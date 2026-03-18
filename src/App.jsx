@@ -23,9 +23,6 @@ const EMPTY = {
   price: "",
   details: "",
   imageUrl: "",
-  imageBase64: "",
-  imageMime: "",
-  imageFileName: "",
 };
 
 export default function App() {
@@ -33,6 +30,8 @@ export default function App() {
   const [products, setProducts] = useState([]);
   const [selected, setSelected] = useState({});
   const [form, setForm] = useState(EMPTY);
+  const [imageFile, setImageFile] = useState(null);
+  const [imagePreview, setImagePreview] = useState("");
   const [editId, setEditId] = useState("");
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -53,7 +52,7 @@ export default function App() {
   const [joinForm, setJoinForm] = useState({
     channelId: "",
     rawNumbers: "",
-    expireMinutes: "60",
+    expireSeconds: "3600",
   });
   const [savingJoin, setSavingJoin] = useState(false);
   const [loadingJoin, setLoadingJoin] = useState(false);
@@ -81,6 +80,30 @@ export default function App() {
   function notify(type, text) {
     setFlash({ type, text });
     setTimeout(() => setFlash(null), 4000);
+  }
+
+  function readFileAsDataUrl(file) {
+    return new Promise((res, rej) => {
+      const r = new FileReader();
+      r.onload = () => res(String(r.result || ""));
+      r.onerror = rej;
+      r.readAsDataURL(file);
+    });
+  }
+
+  function formatDateTime(value) {
+    if (!value) return "—";
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return "—";
+    return d.toLocaleString();
+  }
+
+  function statusClass(status) {
+    const s = String(status || "").toLowerCase();
+    if (s === "approved") return "status-approved";
+    if (s.includes("fail")) return "status-failed";
+    if (s === "issued") return "status-issued";
+    return "status-default";
   }
 
   async function loadAll() {
@@ -130,6 +153,13 @@ export default function App() {
     return () => clearInterval(ping);
   }, []);
 
+  useEffect(
+    () => () => {
+      if (imagePreview) URL.revokeObjectURL(imagePreview);
+    },
+    [imagePreview],
+  );
+
   async function handleImage(e) {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -137,17 +167,12 @@ export default function App() {
       notify("error", "Select an image file");
       return;
     }
-    const url = await new Promise((res, rej) => {
-      const r = new FileReader();
-      r.onload = () => res(String(r.result || ""));
-      r.onerror = rej;
-      r.readAsDataURL(file);
-    });
+    if (imagePreview) URL.revokeObjectURL(imagePreview);
+    const url = URL.createObjectURL(file);
+    setImageFile(file);
+    setImagePreview(url);
     setForm((f) => ({
       ...f,
-      imageBase64: url,
-      imageMime: file.type,
-      imageFileName: file.name,
       imageUrl: "",
     }));
   }
@@ -155,11 +180,17 @@ export default function App() {
   async function handleSubmit(e) {
     e.preventDefault();
     setSubmitting(true);
+    const payload = { ...form };
+    if (imageFile) {
+      payload.imageBase64 = await readFileAsDataUrl(imageFile);
+      payload.imageMime = imageFile.type;
+      payload.imageFileName = imageFile.name;
+    }
     let d;
     if (editId) {
-      d = await apiUpdateProduct(editId, form);
+      d = await apiUpdateProduct(editId, payload);
     } else {
-      d = await apiAddProduct(form);
+      d = await apiAddProduct(payload);
     }
     setSubmitting(false);
     if (!d.ok) {
@@ -167,7 +198,10 @@ export default function App() {
       return;
     }
     notify("success", editId ? "Product updated!" : "Product added!");
+    if (imagePreview) URL.revokeObjectURL(imagePreview);
     setForm(EMPTY);
+    setImageFile(null);
+    setImagePreview("");
     setEditId("");
     await loadAll();
     setView("products");
@@ -180,10 +214,10 @@ export default function App() {
       price: p.price || "",
       details: p.details || "",
       imageUrl: p.imageUrl || "",
-      imageBase64: p.imageBase64 || "",
-      imageMime: p.imageMime || "",
-      imageFileName: p.imageFileName || "",
     });
+    if (imagePreview) URL.revokeObjectURL(imagePreview);
+    setImageFile(null);
+    setImagePreview("");
     setView("add");
   }
 
@@ -243,7 +277,7 @@ export default function App() {
     const d = await apiCreateInterval({
       productIds: selIds,
       channelIds: selChIds,
-      everyMinutes: s / 60,
+      everySeconds: s,
     });
     setSavingInt(false);
     if (!d.ok) {
@@ -304,15 +338,23 @@ export default function App() {
 
   function normalizeInviteRows(payload) {
     const source =
-      payload?.invites ||
       payload?.links ||
+      payload?.invites ||
+      payload?.joinInvites ||
       payload?.items ||
       payload?.results ||
+      payload?.data?.links ||
+      payload?.data?.invites ||
+      payload?.data?.items ||
       [];
     if (!Array.isArray(source)) return [];
 
     return source.map((row, idx) => ({
-      id: row?.id || row?._id || `${idx}-${row?.number || ""}`,
+      id:
+        row?.id ||
+        row?._id ||
+        row?.token ||
+        `${idx}-${row?.number || row?.phoneNumber || ""}`,
       number:
         row?.number ||
         row?.phoneNumber ||
@@ -321,7 +363,11 @@ export default function App() {
         row?.subscriber ||
         "",
       inviteLink: row?.inviteLink || row?.link || row?.url || "",
-      status: row?.status || (row?.inviteLink || row?.link ? "created" : "n/a"),
+      status:
+        row?.status || row?.lifecycle || row?.state || (row?.inviteLink || row?.link ? "issued" : "n/a"),
+      expiresAt: row?.expiresAt || row?.expireAt || row?.expiryAt || "",
+      approvedAt: row?.approvedAt || "",
+      createdAt: row?.createdAt || "",
       error: row?.error || row?.reason || "",
     }));
   }
@@ -333,10 +379,10 @@ export default function App() {
       return;
     }
 
-    const expireMinutesRaw = String(joinForm.expireMinutes || "").trim();
-    const expireMinutes = Number(expireMinutesRaw);
-    if (expireMinutesRaw && (Number.isNaN(expireMinutes) || expireMinutes < 1)) {
-      notify("error", "Expire minutes should be at least 1");
+    const expireSecondsRaw = String(joinForm.expireSeconds || "").trim();
+    const expireSeconds = Number(expireSecondsRaw);
+    if (expireSecondsRaw && (Number.isNaN(expireSeconds) || expireSeconds < 1)) {
+      notify("error", "Expire seconds should be at least 1");
       return;
     }
 
@@ -345,7 +391,9 @@ export default function App() {
       channelId: joinForm.channelId,
       rawNumbers: joinForm.rawNumbers,
     };
-    if (expireMinutesRaw) payload.expireMinutes = expireMinutes;
+    if (expireSecondsRaw) {
+      payload.expireMinutes = Math.max(1, Math.ceil(expireSeconds / 60));
+    }
 
     const d = await apiBulkCreateJoinInvites(payload);
     setSavingJoin(false);
@@ -388,6 +436,24 @@ export default function App() {
     } catch {
       notify("error", "Clipboard blocked. Copy manually.");
     }
+  }
+
+  async function shareInviteLink(row) {
+    if (!row?.inviteLink) return;
+    const message = `${row.number || "Invite"}: ${row.inviteLink}`;
+    if (navigator.share) {
+      try {
+        await navigator.share({
+          title: "Telegram Join Invite",
+          text: message,
+        });
+        return;
+      } catch {
+        // Fallback below.
+      }
+    }
+    const wa = `https://wa.me/?text=${encodeURIComponent(message)}`;
+    window.open(wa, "_blank", "noopener,noreferrer");
   }
 
   const NAV = [
@@ -484,8 +550,11 @@ export default function App() {
                 <button
                   className="btn-secondary"
                   onClick={() => {
+                    if (imagePreview) URL.revokeObjectURL(imagePreview);
                     setEditId("");
                     setForm(EMPTY);
+                    setImageFile(null);
+                    setImagePreview("");
                     setView("add");
                   }}
                 >
@@ -546,7 +615,6 @@ export default function App() {
                       {selected[p.id] && <div className="card-tick">✓</div>}
                       <img
                         src={
-                          p.imageBase64 ||
                           p.imageUrl ||
                           "https://placehold.co/400x300/f8fafc/cbd5e1?text=No+Image"
                         }
@@ -559,7 +627,7 @@ export default function App() {
                       />
                       <div className="card-body">
                         <h3 className="card-name">{p.name}</h3>
-                        <p className="card-price">{p.price}</p>
+                        {p.price && <p className="card-price">{p.price}</p>}
                         {p.details && <p className="card-desc">{p.details}</p>}
                       </div>
                       <div
@@ -660,7 +728,7 @@ export default function App() {
                         {intervals.map((iv) => (
                           <div key={iv.id} className="int-row">
                             <span>
-                              Every {Math.max(1, Math.round((iv.everyMinutes || 0) * 60))}sec ·{" "}
+                              Every {Math.max(1, Math.round(iv.everySeconds || (iv.everyMinutes || 0) * 60))}sec ·{" "}
                               {iv.productIds?.length || 0} products
                             </span>
                             <span
@@ -717,7 +785,6 @@ export default function App() {
                         >
                           <img
                             src={
-                              p.imageBase64 ||
                               p.imageUrl ||
                               "https://placehold.co/80x80/f8fafc/cbd5e1?text=?"
                             }
@@ -730,7 +797,7 @@ export default function App() {
                           />
                           <div className="mini-info">
                             <p className="mini-name">{p.name}</p>
-                            <p className="mini-price">{p.price}</p>
+                            {p.price && <p className="mini-price">{p.price}</p>}
                           </div>
                           {selected[p.id] && <span className="mini-ck">✓</span>}
                         </div>
@@ -781,8 +848,11 @@ export default function App() {
                 <button
                   className="btn-secondary"
                   onClick={() => {
+                    if (imagePreview) URL.revokeObjectURL(imagePreview);
                     setEditId("");
                     setForm(EMPTY);
+                    setImageFile(null);
+                    setImagePreview("");
                     setView("products");
                   }}
                 >
@@ -817,9 +887,9 @@ export default function App() {
               <div className="field">
                 <label>Photo</label>
                 <label className="file-zone" htmlFor="img-pick">
-                  {form.imageBase64 || form.imageUrl ? (
+                  {imagePreview || form.imageUrl ? (
                     <img
-                      src={form.imageBase64 || form.imageUrl}
+                      src={imagePreview || form.imageUrl}
                       alt="preview"
                       className="img-preview"
                     />
@@ -840,19 +910,19 @@ export default function App() {
                   onChange={handleImage}
                   style={{ display: "none" }}
                 />
-                {(form.imageBase64 || form.imageUrl) && (
+                {(imagePreview || form.imageUrl) && (
                   <button
                     type="button"
                     className="btn-text mt4"
-                    onClick={() =>
+                    onClick={() => {
+                      if (imagePreview) URL.revokeObjectURL(imagePreview);
+                      setImageFile(null);
+                      setImagePreview("");
                       setForm((f) => ({
                         ...f,
-                        imageBase64: "",
                         imageUrl: "",
-                        imageMime: "",
-                        imageFileName: "",
-                      }))
-                    }
+                      }));
+                    }}
                   >
                     Remove image
                   </button>
@@ -979,16 +1049,16 @@ export default function App() {
                       </select>
                     </div>
                     <div className="field">
-                      <label>Expire in Minutes</label>
+                      <label>Expire in Seconds</label>
                       <input
                         type="number"
                         min="1"
-                        placeholder="60"
-                        value={joinForm.expireMinutes}
+                        placeholder="3600"
+                        value={joinForm.expireSeconds}
                         onChange={(e) =>
                           setJoinForm((s) => ({
                             ...s,
-                            expireMinutes: e.target.value,
+                            expireSeconds: e.target.value,
                           }))
                         }
                       />
@@ -1025,8 +1095,8 @@ export default function App() {
                       </button>
                     </div>
                     <p className="sub join-note">
-                      Telegram approval here is based on issued link usage, not
-                      strict phone-owner identity verification.
+                      Telegram bot cannot DM by phone number; share generated
+                      invite link via SMS/WhatsApp/etc.
                     </p>
                   </form>
                 </div>
@@ -1082,43 +1152,72 @@ export default function App() {
                   {joinRows.length === 0 ? (
                     <p className="sub">No invite links loaded yet.</p>
                   ) : (
-                    <div className="join-list">
-                      {joinRows.map((row) => (
-                        <div key={row.id} className="join-row">
-                          <div className="join-main">
-                            <strong>{row.number || "Unknown number"}</strong>
-                            <span className="sub">{row.status}</span>
-                            {row.error && (
-                              <span className="sub join-err">{row.error}</span>
-                            )}
-                          </div>
-                          <div className="join-side">
-                            {row.inviteLink ? (
-                              <>
-                                <a
-                                  href={row.inviteLink}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="btn-text"
-                                >
-                                  Open
-                                </a>
-                                <button
-                                  type="button"
-                                  className="btn-text"
-                                  onClick={() =>
-                                    copyText(row.inviteLink, "Link copied")
-                                  }
-                                >
-                                  Copy
-                                </button>
-                              </>
-                            ) : (
-                              <span className="sub">No link</span>
-                            )}
-                          </div>
-                        </div>
-                      ))}
+                    <div className="join-table-wrap">
+                      <table className="join-table">
+                        <thead>
+                          <tr>
+                            <th>Number</th>
+                            <th>Status</th>
+                            <th>Expires At</th>
+                            <th>Invite Link</th>
+                            <th>Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {joinRows.map((row) => (
+                            <tr key={row.id}>
+                              <td>{row.number || "Unknown number"}</td>
+                              <td>
+                                <span className={`status-pill ${statusClass(row.status)}`}>
+                                  {row.status || "n/a"}
+                                </span>
+                                {row.error && (
+                                  <div className="join-err">{row.error}</div>
+                                )}
+                              </td>
+                              <td>{formatDateTime(row.expiresAt)}</td>
+                              <td>
+                                {row.inviteLink ? (
+                                  <a
+                                    href={row.inviteLink}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="join-link"
+                                  >
+                                    {row.inviteLink}
+                                  </a>
+                                ) : (
+                                  <span className="sub">No link</span>
+                                )}
+                              </td>
+                              <td>
+                                <div className="join-side">
+                                  {row.inviteLink && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="btn-text"
+                                        onClick={() =>
+                                          copyText(row.inviteLink, "Link copied")
+                                        }
+                                      >
+                                        Copy
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn-text"
+                                        onClick={() => shareInviteLink(row)}
+                                      >
+                                        Share
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
                     </div>
                   )}
                 </div>

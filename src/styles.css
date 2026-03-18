@@ -497,6 +497,7 @@ body {
 
 .chip:hover { border-color: var(--blue); color: var(--blue); }
 .chip-on { background: var(--blue); border-color: var(--blue); color: #fff; }
+.chip-on:hover { background: var(--blue-dk); border-color: var(--blue-dk); color: #fff; }
 
 .auto-row {
   display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;
@@ -673,38 +674,91 @@ body {
   margin-bottom: 0;
 }
 
-.join-list {
-  display: flex;
-  flex-direction: column;
-  gap: 0.55rem;
-}
-
-.join-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
+.join-table-wrap {
+  overflow-x: auto;
   border: 1px solid var(--border);
   border-radius: var(--r-sm);
-  padding: 0.65rem 0.75rem;
-  background: var(--bg);
 }
 
-.join-main {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
+.join-table {
+  width: 100%;
+  border-collapse: collapse;
+  min-width: 820px;
+}
+
+.join-table th,
+.join-table td {
+  text-align: left;
+  padding: 0.65rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.join-table th {
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.join-table tr:last-child td {
+  border-bottom: none;
+}
+
+.join-link {
+  color: var(--blue);
+  text-decoration: none;
+  font-size: 0.8rem;
+  word-break: break-all;
+}
+
+.join-link:hover {
+  text-decoration: underline;
 }
 
 .join-side {
   display: flex;
   align-items: center;
   gap: 0.35rem;
-  flex-shrink: 0;
+  flex-wrap: wrap;
 }
 
 .join-err {
   color: var(--red);
+  font-size: 0.78rem;
+  margin-top: 0.2rem;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 0.15rem 0.5rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: lowercase;
+}
+
+.status-issued {
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.status-approved {
+  background: #ecfdf5;
+  color: #047857;
+}
+
+.status-failed {
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+.status-default {
+  background: var(--bg);
+  color: var(--muted);
 }
 
 /* ─── MODAL ─── */
@@ -780,8 +834,6 @@ body {
   .head-actions { flex-direction: column; }
   .head-actions button { width: 100%; }
   .mini-grid { grid-template-columns: 1fr 1fr; }
-  .join-row { flex-direction: column; align-items: flex-start; }
-  .join-side { width: 100%; justify-content: flex-start; }
 }
 
 @media (max-width: 380px) {
