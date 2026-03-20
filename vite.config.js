@@ -5,7 +5,7 @@ export default defineConfig({
   plugins: [react()],
   server: {
     host: "0.0.0.0",
-    port: 5000,
+    port: 1000,
     allowedHosts: true,
     strictPort: true,
   },

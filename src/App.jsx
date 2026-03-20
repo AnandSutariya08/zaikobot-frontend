@@ -21,6 +21,174 @@ import {
   apiTelegramCheck,
   apiUpdateProduct,
 } from "./api";
+import {
+  Document as PdfDocument,
+  Image,
+  Page,
+  StyleSheet,
+  Text,
+  View,
+  pdf,
+} from "@react-pdf/renderer";
+
+async function readBlobAsDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function loadImageForTablePdf(url) {
+  if (!url) return null;
+  try {
+    const response = await fetch(url);
+    if (!response.ok) return null;
+    const blob = await response.blob();
+    if (!blob.type.startsWith("image/")) return null;
+    return await readBlobAsDataUrl(blob);
+  } catch {
+    return null;
+  }
+}
+
+async function mapWithConcurrency(items, limit, mapper) {
+  const normalizedLimit = Math.max(1, Number(limit) || 1);
+  const results = new Array(items.length);
+  let index = 0;
+
+  async function worker() {
+    while (true) {
+      const current = index;
+      index += 1;
+      if (current >= items.length) return;
+      results[current] = await mapper(items[current], current);
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(normalizedLimit, items.length) }, () => worker()),
+  );
+  return results;
+}
+
+const pdfStyles = StyleSheet.create({
+  page: {
+    paddingTop: 28,
+    paddingHorizontal: 24,
+    paddingBottom: 28,
+    fontSize: 9,
+    color: "#0f172a",
+  },
+  title: {
+    fontSize: 15,
+    fontWeight: 700,
+    marginBottom: 4,
+  },
+  meta: {
+    fontSize: 9,
+    color: "#475569",
+    marginBottom: 10,
+  },
+  table: {
+    borderWidth: 1,
+    borderColor: "#cbd5e1",
+  },
+  row: {
+    flexDirection: "row",
+    borderBottomWidth: 1,
+    borderBottomColor: "#e2e8f0",
+  },
+  headerRow: {
+    backgroundColor: "#f1f5f9",
+  },
+  cell: {
+    paddingVertical: 6,
+    paddingHorizontal: 6,
+    borderRightWidth: 1,
+    borderRightColor: "#e2e8f0",
+  },
+  noCol: { width: "8%" },
+  nameCol: { width: "24%" },
+  priceCol: { width: "14%" },
+  detailsCol: { width: "34%" },
+  imageCol: { width: "18%", borderRightWidth: 0 },
+  headText: {
+    fontSize: 9,
+    fontWeight: 700,
+  },
+  bodyText: {
+    fontSize: 8.5,
+    lineHeight: 1.25,
+  },
+});
+
+function shortText(value, maxLen) {
+  const text = String(value || "").replace(/\s+/g, " ").trim();
+  if (!text) return "-";
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, maxLen - 1)}...`;
+}
+
+function ProductTablePdf({ rows, generatedAt }) {
+  return (
+    <PdfDocument>
+      <Page size="A4" style={pdfStyles.page}>
+        <Text style={pdfStyles.title}>Product Catalog (Table View)</Text>
+        <Text style={pdfStyles.meta}>
+          Generated {generatedAt} | {rows.length} product(s)
+        </Text>
+
+        <View style={pdfStyles.table}>
+          <View style={[pdfStyles.row, pdfStyles.headerRow]} fixed>
+            <View style={[pdfStyles.cell, pdfStyles.noCol]}>
+              <Text style={pdfStyles.headText}>No</Text>
+            </View>
+            <View style={[pdfStyles.cell, pdfStyles.nameCol]}>
+              <Text style={pdfStyles.headText}>Product</Text>
+            </View>
+            <View style={[pdfStyles.cell, pdfStyles.priceCol]}>
+              <Text style={pdfStyles.headText}>Price</Text>
+            </View>
+            <View style={[pdfStyles.cell, pdfStyles.detailsCol]}>
+              <Text style={pdfStyles.headText}>Details</Text>
+            </View>
+            <View style={[pdfStyles.cell, pdfStyles.imageCol]}>
+              <Text style={pdfStyles.headText}>Image</Text>
+            </View>
+          </View>
+
+          {rows.map((row) => (
+            <View key={row.id} style={pdfStyles.row} wrap={false}>
+              <View style={[pdfStyles.cell, pdfStyles.noCol]}>
+                <Text style={pdfStyles.bodyText}>{row.no}</Text>
+              </View>
+              <View style={[pdfStyles.cell, pdfStyles.nameCol]}>
+                <Text style={pdfStyles.bodyText}>{row.name}</Text>
+              </View>
+              <View style={[pdfStyles.cell, pdfStyles.priceCol]}>
+                <Text style={pdfStyles.bodyText}>{row.price}</Text>
+              </View>
+              <View style={[pdfStyles.cell, pdfStyles.detailsCol]}>
+                <Text style={pdfStyles.bodyText}>{row.details}</Text>
+              </View>
+              <View style={[pdfStyles.cell, pdfStyles.imageCol]}>
+                <View style={pdfStyles.imageWrap}>
+                  {row.imageSrc ? (
+                    <Image src={row.imageSrc} style={pdfStyles.imageThumb} />
+                  ) : (
+                    <Text style={pdfStyles.bodyText}>No image</Text>
+                  )}
+                </View>
+              </View>
+            </View>
+          ))}
+        </View>
+      </Page>
+    </PdfDocument>
+  );
+}
 
 const EMPTY = {
   name: "",
@@ -29,7 +197,30 @@ const EMPTY = {
   imageUrl: "",
 };
 
-const GROUP_LIMIT = 100;
+const RANGE_SIZE = 100;
+
+function buildIndexRanges(total, step = RANGE_SIZE) {
+  const ranges = [];
+  for (let start = 0; start < total; start += step) {
+    const end = Math.min(start + step, total);
+    ranges.push({
+      key: `${start}-${end}`,
+      start,
+      end,
+      label: `${start}-${end}`,
+    });
+  }
+  return ranges;
+}
+
+function filterItemsByRanges(items, ranges, selectedRangesMap) {
+  const active = ranges.filter((r) => selectedRangesMap[r.key]);
+  if (!active.length) return items;
+  return items.filter((_, idx) =>
+    active.some((r) => idx >= r.start && idx < r.end),
+  );
+}
+
 const EMPTY_GROUP_FORM = {
   id: "",
   name: "",
@@ -71,11 +262,16 @@ export default function App() {
   const [loadingJoin, setLoadingJoin] = useState(false);
   const [joinRows, setJoinRows] = useState([]);
   const [intervals, setIntervals] = useState([]);
-  const [seconds, setSeconds] = useState("5");
+  const [seconds, setSeconds] = useState("3");
   const [savingInt, setSavingInt] = useState(false);
   const [modal, setModal] = useState(null);
   const [groupModal, setGroupModal] = useState(null);
   const [groupSaving, setGroupSaving] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [broadcastSearch, setBroadcastSearch] = useState("");
+  const [broadcastRangeFilter, setBroadcastRangeFilter] = useState({});
+  const [groupSearch, setGroupSearch] = useState("");
+  const [groupRangeFilter, setGroupRangeFilter] = useState({});
 
   const selIds = useMemo(
     () =>
@@ -120,10 +316,6 @@ export default function App() {
     if (!selGroupIds.length) return products;
     return products.filter((p) => selectedGroupProductIds.has(p.id));
   }, [products, selGroupIds.length, selectedGroupProductIds]);
-  const visibleSelectedCount = useMemo(
-    () => broadcastProducts.filter((p) => selected[p.id]).length,
-    [broadcastProducts, selected],
-  );
   const canSendOrSchedule = selChIds.length > 0 && selIds.length > 0;
   const groupModalProductIds = useMemo(() => {
     if (!groupModal) return [];
@@ -131,7 +323,50 @@ export default function App() {
       .filter(([, v]) => v)
       .map(([id]) => id);
   }, [groupModal]);
-  const groupModalOverLimit = groupModalProductIds.length > GROUP_LIMIT;
+  const filteredBroadcastProducts = useMemo(() => {
+    if (!broadcastSearch.trim()) return broadcastProducts;
+    const q = broadcastSearch.toLowerCase();
+    return broadcastProducts.filter(
+      (p) =>
+        (p.name || "").toLowerCase().includes(q) ||
+        (p.price || "").toLowerCase().includes(q),
+    );
+  }, [broadcastProducts, broadcastSearch]);
+  const broadcastRanges = useMemo(
+    () => buildIndexRanges(filteredBroadcastProducts.length),
+    [filteredBroadcastProducts.length],
+  );
+  const rangeFilteredBroadcastProducts = useMemo(
+    () =>
+      filterItemsByRanges(
+        filteredBroadcastProducts,
+        broadcastRanges,
+        broadcastRangeFilter,
+      ),
+    [filteredBroadcastProducts, broadcastRanges, broadcastRangeFilter],
+  );
+  const filteredGroupProducts = useMemo(() => {
+    if (!groupSearch.trim()) return products;
+    const q = groupSearch.toLowerCase();
+    return products.filter(
+      (p) =>
+        (p.name || "").toLowerCase().includes(q) ||
+        (p.price || "").toLowerCase().includes(q),
+    );
+  }, [products, groupSearch]);
+  const groupRanges = useMemo(
+    () => buildIndexRanges(filteredGroupProducts.length),
+    [filteredGroupProducts.length],
+  );
+  const rangeFilteredGroupProducts = useMemo(
+    () =>
+      filterItemsByRanges(filteredGroupProducts, groupRanges, groupRangeFilter),
+    [filteredGroupProducts, groupRanges, groupRangeFilter],
+  );
+  const visibleSelectedCount = useMemo(
+    () => rangeFilteredBroadcastProducts.filter((p) => selected[p.id]).length,
+    [rangeFilteredBroadcastProducts, selected],
+  );
 
   function notify(type, text) {
     setFlash({ type, text });
@@ -237,6 +472,10 @@ export default function App() {
     setSelected(next);
   }, [selGroupIds, selectedGroupProductIds]);
 
+  useEffect(() => {
+    setBroadcastRangeFilter({});
+  }, [selGroupIds]);
+
   async function handleImage(e) {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -316,6 +555,8 @@ export default function App() {
 
   function openCreateGroup() {
     setGroupModal({ ...EMPTY_GROUP_FORM });
+    setGroupSearch("");
+    setGroupRangeFilter({});
   }
 
   function openEditGroup(group) {
@@ -328,11 +569,15 @@ export default function App() {
       name: group.name || "",
       selected: selectedMap,
     });
+    setGroupSearch("");
+    setGroupRangeFilter({});
   }
 
   function closeGroupModal() {
     if (groupSaving) return;
     setGroupModal(null);
+    setGroupSearch("");
+    setGroupRangeFilter({});
   }
 
   async function saveGroup(e) {
@@ -348,11 +593,6 @@ export default function App() {
       notify("error", "Group name is required");
       return;
     }
-    if (productIds.length > GROUP_LIMIT) {
-      notify("error", "A group can have at most 100 products");
-      return;
-    }
-
     setGroupSaving(true);
     const payload = { name, productIds };
     const d = groupModal.id
@@ -423,8 +663,8 @@ export default function App() {
       return;
     }
     const s = Number(seconds);
-    if (isNaN(s) || s < 5) {
-      notify("error", "Min 5 seconds");
+    if (isNaN(s) || s < 3) {
+      notify("error", "Min 3 seconds");
       return;
     }
     setSavingInt(true);
@@ -593,6 +833,56 @@ export default function App() {
     }
   }
 
+  async function downloadProductsPdf() {
+    const sourceProducts = selIds.length
+      ? products.filter((p) => selected[p.id])
+      : products;
+    if (!sourceProducts.length) {
+      notify("error", "No products available to export");
+      return;
+    }
+
+    setDownloadingPdf(true);
+    try {
+      const generatedAt = new Date().toLocaleString();
+      const imageCache = new Map();
+      const rows = await mapWithConcurrency(sourceProducts, 3, async (product, index) => {
+        const imageUrl = String(product.imageUrl || "").trim();
+        if (imageUrl && !imageCache.has(imageUrl)) {
+          imageCache.set(imageUrl, loadImageForTablePdf(imageUrl));
+        }
+        return {
+          id: product.id || `${index}`,
+          no: String(index + 1),
+          name: shortText(product.name || "Unnamed Product", 48),
+          price: shortText(product.price || "-", 24),
+          details: shortText(product.details || "-", 110),
+          imageSrc: imageUrl ? await imageCache.get(imageUrl) : null,
+        };
+      });
+      const blob = await pdf(
+        <ProductTablePdf rows={rows} generatedAt={generatedAt} />,
+      ).toBlob();
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      const stamp = new Date().toISOString().slice(0, 10);
+      link.href = objectUrl;
+      link.download = `product-catalog-table-${stamp}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(objectUrl);
+      notify(
+        "success",
+        `PDF downloaded (${sourceProducts.length} product${sourceProducts.length > 1 ? "s" : ""})`,
+      );
+    } catch {
+      notify("error", "Failed to generate PDF");
+    } finally {
+      setDownloadingPdf(false);
+    }
+  }
+
   async function shareInviteLink(row) {
     if (!row?.inviteLink) return;
     const message = `${row.number || "Invite"}: ${row.inviteLink}`;
@@ -699,6 +989,15 @@ export default function App() {
                 </p>
               </div>
               <div className="head-actions">
+                <button
+                  className="btn-secondary"
+                  onClick={downloadProductsPdf}
+                  disabled={products.length === 0 || downloadingPdf}
+                >
+                  {downloadingPdf
+                    ? "Preparing PDF..."
+                    : `Download PDF${selIds.length ? ` (${selIds.length})` : ""}`}
+                </button>
                 {selIds.length > 0 && (
                   <button
                     className="btn-primary"
@@ -1009,7 +1308,7 @@ export default function App() {
                               }))
                             }
                           >
-                            {selGroups[group.id]}
+                            {selGroups[group.id] ? "Selected: " : ""}
                             {group.name}
                           </button>
                         ))}
@@ -1024,7 +1323,7 @@ export default function App() {
                       <input
                         className="num-input"
                         type="number"
-                        min="5"
+                        min="3"
                         value={seconds}
                         onChange={(e) => setSeconds(e.target.value)}
                       />
@@ -1033,13 +1332,13 @@ export default function App() {
                         className="btn-secondary btn-sm"
                         onClick={startAuto}
                         disabled={
-                          savingInt || !canSendOrSchedule || Number(seconds) < 5
+                          savingInt || !canSendOrSchedule || Number(seconds) < 3
                         }
                       >
                         {savingInt ? "..." : "Start"}
                       </button>
                     </div>
-                    <p className="sub mt4">Minimum interval is 5 seconds.</p>
+                    <p className="sub mt4">Minimum interval is 3 seconds.</p>
                     {intervals.length > 0 && (
                       <div className="int-list">
                         {intervals.map((iv) => (
@@ -1047,7 +1346,7 @@ export default function App() {
                             <span>
                               Every{" "}
                               {Math.max(
-                                5,
+                                3,
                                 Math.round(
                                   iv.everySeconds ||
                                     (iv.everyMinutes || 0) * 60,
@@ -1080,14 +1379,16 @@ export default function App() {
                   <div className="bc-card">
                     <div className="bc-head-row">
                       <h3 className="bc-title">
-                        Select Products ({visibleSelectedCount}/{broadcastProducts.length})
+                        Select Products ({visibleSelectedCount}/{rangeFilteredBroadcastProducts.length})
                       </h3>
                       <div className="bc-btns">
                         <button
                           className="btn-text"
                           onClick={() => {
                             const n = {};
-                            broadcastProducts.forEach((p) => (n[p.id] = true));
+                            rangeFilteredBroadcastProducts.forEach(
+                              (p) => (n[p.id] = true),
+                            );
                             setSelected(n);
                           }}
                         >
@@ -1101,12 +1402,50 @@ export default function App() {
                         </button>
                       </div>
                     </div>
+                    <input
+                      type="search"
+                      className="bc-search-input"
+                      placeholder="Search products by name or price..."
+                      value={broadcastSearch}
+                      onChange={(e) => setBroadcastSearch(e.target.value)}
+                    />
+                    <div className="range-toolbar">
+                      <div className="range-chips">
+                        {broadcastRanges.map((r) => (
+                          <button
+                            key={r.key}
+                            type="button"
+                          className={`range-chip${broadcastRangeFilter[r.key] ? " range-chip-on" : ""}`}
+                          onClick={() =>
+                              setBroadcastRangeFilter((prev) =>
+                                prev[r.key] ? {} : { [r.key]: true },
+                              )
+                            }
+                          >
+                            {r.label}
+                          </button>
+                        ))}
+                      </div>
+                      {Object.values(broadcastRangeFilter).some(Boolean) && (
+                        <button
+                          type="button"
+                          className="btn-text"
+                          onClick={() => setBroadcastRangeFilter({})}
+                        >
+                          Clear range
+                        </button>
+                      )}
+                    </div>
                     <div className="bc-products-scroll">
                       {broadcastProducts.length === 0 ? (
                         <p className="sub">No products found in selected groups.</p>
+                      ) : filteredBroadcastProducts.length === 0 ? (
+                        <p className="sub">No products match your search.</p>
+                      ) : rangeFilteredBroadcastProducts.length === 0 ? (
+                        <p className="sub">No products in selected ranges.</p>
                       ) : (
                         <div className="mini-grid">
-                          {broadcastProducts.map((p) => (
+                          {rangeFilteredBroadcastProducts.map((p) => (
                             <div
                               key={p.id}
                               className={`mini${selected[p.id] ? " mini-on" : ""}`}
@@ -1117,13 +1456,13 @@ export default function App() {
                               <img
                                 src={
                                   p.imageUrl ||
-                                  "https://placehold.co/80x80/f8fafc/cbd5e1?text=?"
+                                  "https://placehold.co/200x140/f8fafc/cbd5e1?text=?"
                                 }
                                 alt={p.name}
                                 className="mini-img"
                                 onError={(e) => {
                                   e.target.src =
-                                    "https://placehold.co/80x80/f8fafc/cbd5e1?text=?";
+                                    "https://placehold.co/200x140/f8fafc/cbd5e1?text=?";
                                 }}
                               />
                               <div className="mini-info">
@@ -1553,70 +1892,124 @@ export default function App() {
               {groupModal.id ? "Edit Product Group" : "Create Product Group"}
             </h2>
             <form onSubmit={saveGroup}>
-              <div className="field">
-                <label>Group Name *</label>
-                <input
-                  type="text"
-                  required
-                  value={groupModal.name}
-                  onChange={(e) =>
-                    setGroupModal((prev) => ({
-                      ...prev,
-                      name: e.target.value,
-                    }))
-                  }
-                  placeholder="e.g. Kitchen Items"
-                />
-              </div>
-              <div className="field">
-                <label>Products</label>
-                <p className="sub">
-                  Selected: {groupModalProductIds.length}/{GROUP_LIMIT}
-                </p>
-                {groupModalOverLimit && (
-                  <p className="form-error">
-                    A group can have at most 100 products
-                  </p>
-                )}
-                <div className="group-product-list">
-                  {products.map((p) => (
-                    <label
-                      key={p.id}
-                      className={`group-product-item${groupModal.selected[p.id] ? " group-product-item-on" : ""}`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={Boolean(groupModal.selected[p.id])}
-                        onChange={() =>
-                          setGroupModal((prev) => ({
-                            ...prev,
-                            selected: {
-                              ...prev.selected,
-                              [p.id]: !prev.selected[p.id],
-                            },
-                          }))
-                        }
-                      />
-                      <img
-                        src={
-                          p.imageUrl ||
-                          "https://placehold.co/140x110/f8fafc/cbd5e1?text=No+Image"
-                        }
-                        alt={p.name}
-                        className="group-product-img"
-                        onError={(e) => {
-                          e.target.src =
-                            "https://placehold.co/140x110/f8fafc/cbd5e1?text=No+Image";
-                        }}
-                      />
-                      <div className="group-product-meta">
-                        <strong>{p.name}</strong>
-                        {p.price && <span>{p.price}</span>}
-                      </div>
+              <div className="modal-group-body">
+                {/* LEFT: group name */}
+                <div className="modal-group-left">
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>Group Name *</label>
+                    <input
+                      type="text"
+                      required
+                      value={groupModal.name}
+                      onChange={(e) =>
+                        setGroupModal((prev) => ({
+                          ...prev,
+                          name: e.target.value,
+                        }))
+                      }
+                      placeholder="e.g. Kitchen Items"
+                    />
+                  </div>
+                  <div className="sum-row" style={{ padding: "0.5rem 0.75rem", background: "var(--bg)", borderRadius: "var(--r-sm)", border: "1px solid var(--border)" }}>
+                    <span className="sub">Selected</span>
+                    <strong>{groupModalProductIds.length}</strong>
+                  </div>
+                </div>
+
+                {/* RIGHT: product search + list */}
+                <div className="modal-group-right">
+                  <div className="group-products-header">
+                    <label>
+                      Products ({rangeFilteredGroupProducts.length}
+                      {groupSearch.trim() ? " matching" : " total"})
                     </label>
-                  ))}
+                  </div>
+                  <input
+                    type="search"
+                    className="bc-search-input"
+                    placeholder="Search by name or price..."
+                    value={groupSearch}
+                    onChange={(e) => setGroupSearch(e.target.value)}
+                    style={{ marginBottom: "0.5rem" }}
+                  />
+                  <div className="range-toolbar">
+                    <div className="range-chips">
+                      {groupRanges.map((r) => (
+                        <button
+                          key={r.key}
+                          type="button"
+                          className={`range-chip${groupRangeFilter[r.key] ? " range-chip-on" : ""}`}
+                          onClick={() =>
+                            setGroupRangeFilter((prev) =>
+                              prev[r.key] ? {} : { [r.key]: true },
+                            )
+                          }
+                        >
+                          {r.label}
+                        </button>
+                      ))}
+                    </div>
+                    {Object.values(groupRangeFilter).some(Boolean) && (
+                      <button
+                        type="button"
+                        className="btn-text"
+                        onClick={() => setGroupRangeFilter({})}
+                      >
+                        Clear range
+                      </button>
+                    )}
+                  </div>
+                  <div className="group-product-list">
+                    {filteredGroupProducts.length === 0 ? (
+                      <p className="sub" style={{ padding: "0.75rem", gridColumn: "1/-1" }}>
+                        No products match your search.
+                      </p>
+                    ) : rangeFilteredGroupProducts.length === 0 ? (
+                      <p className="sub" style={{ padding: "0.75rem", gridColumn: "1/-1" }}>
+                        No products in selected ranges.
+                      </p>
+                    ) : (
+                      rangeFilteredGroupProducts.map((p) => (
+                        <label
+                          key={p.id}
+                          className={`group-product-item${groupModal.selected[p.id] ? " group-product-item-on" : ""}`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(groupModal.selected[p.id])}
+                            onChange={() =>
+                              setGroupModal((prev) => ({
+                                ...prev,
+                                selected: {
+                                  ...prev.selected,
+                                  [p.id]: !prev.selected[p.id],
+                                },
+                              }))
+                            }
+                          />
+                          <img
+                            src={
+                              p.imageUrl ||
+                              "https://placehold.co/110x80/f8fafc/cbd5e1?text=?"
+                            }
+                            alt={p.name}
+                            className="group-product-img"
+                            onError={(e) => {
+                              e.target.src =
+                                "https://placehold.co/110x80/f8fafc/cbd5e1?text=?";
+                            }}
+                          />
+                          <div className="group-product-meta">
+                            <strong>{p.name}</strong>
+                            {p.price && <span>{p.price}</span>}
+                          </div>
+                        </label>
+                      ))
+                    )}
+                  </div>
                 </div>
               </div>
+
               <div className="group-modal-actions">
                 <button
                   type="button"
@@ -1628,7 +2021,7 @@ export default function App() {
                 <button
                   type="submit"
                   className="btn-primary"
-                  disabled={groupSaving || groupModalOverLimit}
+                  disabled={groupSaving}
                 >
                   {groupSaving
                     ? "Saving..."
@@ -1670,4 +2063,3 @@ export default function App() {
     </div>
   );
 }
-
