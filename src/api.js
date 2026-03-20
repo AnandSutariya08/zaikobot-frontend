@@ -20,7 +20,7 @@ async function request(path, options = {}) {
       ok: false,
       error: data?.error || data?.message || `Request failed (${res.status})`,
       hint: data?.hint || "",
-      details: data?.details || null
+      details: data?.details || null,
     };
   }
 
@@ -35,7 +35,7 @@ export function apiAddProduct(payload) {
   return request("/products", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
   });
 }
 
@@ -47,15 +47,15 @@ export function apiUpdateProduct(id, payload) {
   return request(`/products/${id}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
   });
 }
 
-export function apiSendProducts(productIds, channelIds) {
+export function apiSendProducts(payload) {
   return request("/send", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ productIds, channelIds })
+    body: JSON.stringify(payload),
   });
 }
 
@@ -71,7 +71,7 @@ export function apiAddChannel(payload) {
   return request("/channels", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
   });
 }
 
@@ -87,7 +87,7 @@ export function apiCreateSchedule(payload) {
   return request("/schedules", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
   });
 }
 
@@ -104,7 +104,7 @@ export function apiBulkAddSubscribers(payload) {
   return request("/subscribers/bulk", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
   });
 }
 
@@ -112,14 +112,12 @@ export function apiBulkCreateJoinInvites(payload) {
   return request("/join-invites/bulk", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
   });
 }
 
 export function apiGetJoinInvitesStatus(channelId) {
-  const query = channelId
-    ? `?channelId=${encodeURIComponent(channelId)}`
-    : "";
+  const query = channelId ? `?channelId=${encodeURIComponent(channelId)}` : "";
   return request(`/join-invites${query}`);
 }
 
@@ -131,18 +129,44 @@ export function apiCreateInterval(payload) {
   return request("/intervals", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
   });
 }
 
 export function apiStartInterval(id) {
   return request(`/intervals/${id}/start`, {
-    method: "POST"
+    method: "POST",
   });
 }
 
 export function apiStopInterval(id) {
   return request(`/intervals/${id}/stop`, {
-    method: "POST"
+    method: "POST",
+  });
+}
+
+export function apiGetProductGroups() {
+  return request("/product-groups");
+}
+
+export function apiCreateProductGroup(payload) {
+  return request("/product-groups", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function apiUpdateProductGroup(id, payload) {
+  return request(`/product-groups/${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function apiDeleteProductGroup(id) {
+  return request(`/product-groups/${id}`, {
+    method: "DELETE",
   });
 }
