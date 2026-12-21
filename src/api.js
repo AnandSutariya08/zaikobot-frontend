@@ -59,6 +59,10 @@ export function apiSendProducts(payload) {
   });
 }
 
+export function apiHealthCheck() {
+  return request("/health");
+}
+
 export function apiTelegramCheck() {
   return request("/telegram/check");
 }

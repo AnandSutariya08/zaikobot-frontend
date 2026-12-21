@@ -4,26 +4,32 @@ import {
   apiAddProduct,
   apiBulkAddSubscribers,
   apiBulkCreateJoinInvites,
-  apiCreateProductGroup,
   apiCreateInterval,
+  apiCreateProductGroup,
+  apiCreateSchedule,
   apiDeleteChannel,
-  apiDeleteProductGroup,
   apiDeleteProduct,
+  apiDeleteProductGroup,
+  apiDeleteSchedule,
   apiGetChannels,
   apiGetIntervals,
   apiGetJoinInvitesStatus,
   apiGetProductGroups,
   apiGetProducts,
+  apiGetSchedules,
   apiGetSubscribers,
-  apiStopInterval,
-  apiUpdateProductGroup,
+  apiHealthCheck,
   apiSendProducts,
+  apiStartInterval,
+  apiStopInterval,
   apiTelegramCheck,
   apiUpdateProduct,
+  apiUpdateProductGroup,
 } from "./api";
+import { Icon } from "./icons";
 import {
   Document as PdfDocument,
-  Image,
+  Image as PdfImage,
   Page,
   StyleSheet,
   Text,
@@ -42,6 +48,7 @@ async function readBlobAsDataUrl(blob) {
 
 async function loadImageForTablePdf(url) {
   if (!url) return null;
+  if (url.startsWith("data:image/")) return url;
   try {
     const response = await fetch(url);
     if (!response.ok) return null;
@@ -113,7 +120,18 @@ const pdfStyles = StyleSheet.create({
   nameCol: { width: "24%" },
   priceCol: { width: "14%" },
   detailsCol: { width: "34%" },
-  imageCol: { width: "18%", borderRightWidth: 0 },
+  imageCol: { width: "20%", borderRightWidth: 0 },
+  imageWrap: {
+    width: 48,
+    height: 48,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  imageThumb: {
+    width: 46,
+    height: 46,
+    objectFit: "contain",
+  },
   headText: {
     fontSize: 9,
     fontWeight: 700,
@@ -176,7 +194,7 @@ function ProductTablePdf({ rows, generatedAt }) {
               <View style={[pdfStyles.cell, pdfStyles.imageCol]}>
                 <View style={pdfStyles.imageWrap}>
                   {row.imageSrc ? (
-                    <Image src={row.imageSrc} style={pdfStyles.imageThumb} />
+                    <PdfImage src={row.imageSrc} style={pdfStyles.imageThumb} />
                   ) : (
                     <Text style={pdfStyles.bodyText}>No image</Text>
                   )}
@@ -197,7 +215,17 @@ const EMPTY = {
   imageUrl: "",
 };
 
+const EMPTY_GROUP_FORM = {
+  id: "",
+  name: "",
+  selected: {},
+};
+
 const RANGE_SIZE = 100;
+const PRODUCTS_PAGE_SIZE = 60;
+const MAX_IMAGE_DATA_URL_CHARS = 12 * 1024 * 1024;
+const CLIENT_COMPRESS_THRESHOLD_BYTES = 1024 * 1024;
+const MAX_CLIENT_IMAGE_DIM = 1600;
 
 function buildIndexRanges(total, step = RANGE_SIZE) {
   const ranges = [];
@@ -216,24 +244,117 @@ function buildIndexRanges(total, step = RANGE_SIZE) {
 function filterItemsByRanges(items, ranges, selectedRangesMap) {
   const active = ranges.filter((r) => selectedRangesMap[r.key]);
   if (!active.length) return items;
-  return items.filter((_, idx) =>
-    active.some((r) => idx >= r.start && idx < r.end),
-  );
+  return items.filter((_, idx) => active.some((r) => idx >= r.start && idx < r.end));
 }
 
-const EMPTY_GROUP_FORM = {
-  id: "",
-  name: "",
-  selected: {},
+function getProductImageSrc(product) {
+  return String(product?.imageUrl || product?.imageBase64 || "").trim();
+}
+
+function isIntervalActive(iv) {
+  return iv?.status === "active" || Boolean(iv?.active);
+}
+
+function getIntervalSeconds(iv) {
+  const raw = iv?.everySeconds ?? (iv?.everyMinutes ? Math.round(iv.everyMinutes * 60) : 3);
+  return Math.max(3, Number(raw) || 3);
+}
+
+async function readOptimizedImage(file) {
+  const originalUrl = await new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = () => res(String(r.result || ""));
+    r.onerror = rej;
+    r.readAsDataURL(file);
+  });
+
+  if (
+    file.size <= CLIENT_COMPRESS_THRESHOLD_BYTES ||
+    file.type === "image/gif" ||
+    file.type === "image/svg+xml"
+  ) {
+    return { url: originalUrl, mime: file.type || "image/jpeg" };
+  }
+
+  try {
+    const img = await new Promise((res, rej) => {
+      const el = new Image();
+      el.onload = () => res(el);
+      el.onerror = rej;
+      el.src = originalUrl;
+    });
+    const scale = Math.min(1, MAX_CLIENT_IMAGE_DIM / Math.max(img.width || 1, img.height || 1));
+    const width = Math.max(1, Math.round((img.width || 1) * scale));
+    const height = Math.max(1, Math.round((img.height || 1) * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return { url: originalUrl, mime: file.type || "image/jpeg" };
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const targetMime = file.type === "image/png" ? "image/webp" : "image/jpeg";
+    const compressedUrl = canvas.toDataURL(targetMime, 0.86);
+    if (compressedUrl && compressedUrl.length < originalUrl.length) {
+      return { url: compressedUrl, mime: targetMime };
+    }
+  } catch {
+    // Fall back to original Data URL if canvas conversion fails.
+  }
+
+  return { url: originalUrl, mime: file.type || "image/jpeg" };
+}
+
+const NAV_GROUPS = [
+  {
+    title: "Overview",
+    items: [{ id: "dashboard", label: "Dashboard", icon: "dashboard" }],
+  },
+  {
+    title: "Catalog",
+    items: [
+      { id: "products", label: "Products", icon: "products", countKey: "products" },
+      { id: "product-groups", label: "Product Groups", icon: "groups", countKey: "groups" },
+      { id: "add", label: "Add Product", icon: "plus" },
+    ],
+  },
+  {
+    title: "Content & control",
+    items: [
+      { id: "broadcast", label: "Broadcast", icon: "broadcast", countKey: "selected" },
+      { id: "schedules", label: "Schedules", icon: "schedules", countKey: "pendingSchedules" },
+    ],
+  },
+  {
+    title: "Operations",
+    items: [{ id: "channels", label: "Channels", icon: "channels", countKey: "channels" }],
+  },
+];
+
+const VIEW_META = {
+  dashboard: { group: "Overview", title: "Dashboard", sub: "Catalog & Telegram overview · updating live" },
+  products: { group: "Catalog", title: "Product Catalog", sub: "Search, filter, export PDF, and manage products" },
+  "product-groups": { group: "Catalog", title: "Product Groups", sub: "Group products for fast multi-item broadcasts" },
+  add: { group: "Catalog", title: "Add Product", sub: "Fill in product information and photo" },
+  broadcast: { group: "Content & control", title: "Broadcast", sub: "Send products/groups or manage auto-send intervals" },
+  schedules: { group: "Content & control", title: "Schedules", sub: "Timed Telegram broadcasts and job history" },
+  channels: { group: "Operations", title: "Channels", sub: "Connected channels, subscribers, and join invite links" },
 };
 
 export default function App() {
-  const [view, setView] = useState("products");
+  const [view, setView] = useState("dashboard");
+  const [mobileMenu, setMobileMenu] = useState(false);
   const [products, setProducts] = useState([]);
+  const [productSearch, setProductSearch] = useState("");
+  const [productPage, setProductPage] = useState(1);
+  const [showAllProducts, setShowAllProducts] = useState(false);
   const [selected, setSelected] = useState({});
   const [form, setForm] = useState(EMPTY);
   const [imageFile, setImageFile] = useState(null);
+  const [imageMimeOverride, setImageMimeOverride] = useState("");
+  const [imageBase64Override, setImageBase64Override] = useState("");
   const [imagePreview, setImagePreview] = useState("");
+  const [imageRemoved, setImageRemoved] = useState(false);
   const [editId, setEditId] = useState("");
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -251,6 +372,7 @@ export default function App() {
   const [channels, setChannels] = useState([]);
   const [selCh, setSelCh] = useState({});
   const [chInput, setChInput] = useState("");
+  const [subscribers, setSubscribers] = useState([]);
   const [subForm, setSubForm] = useState({ channelId: "", rawNumbers: "" });
   const [savingSub, setSavingSub] = useState(false);
   const [joinForm, setJoinForm] = useState({
@@ -262,6 +384,9 @@ export default function App() {
   const [loadingJoin, setLoadingJoin] = useState(false);
   const [joinRows, setJoinRows] = useState([]);
   const [intervals, setIntervals] = useState([]);
+  const [schedules, setSchedules] = useState([]);
+  const [scheduleForm, setScheduleForm] = useState({ channelId: "", sendAt: "" });
+  const [savingSched, setSavingSched] = useState(false);
   const [seconds, setSeconds] = useState("3");
   const [savingInt, setSavingInt] = useState(false);
   const [modal, setModal] = useState(null);
@@ -301,9 +426,47 @@ export default function App() {
     });
     return map;
   }, [products]);
-  const selectedGroupProductsCount = useMemo(() => {
-    return selIds.length;
-  }, [selIds]);
+
+  const filteredCatalogProducts = useMemo(() => {
+    const q = productSearch.trim().toLowerCase();
+    if (!q) return products;
+    return products.filter(
+      (p) =>
+        String(p.name || "").toLowerCase().includes(q) ||
+        String(p.price || "").toLowerCase().includes(q) ||
+        String(p.details || "").toLowerCase().includes(q),
+    );
+  }, [products, productSearch]);
+
+  const totalProductPages = Math.max(
+    1,
+    Math.ceil(filteredCatalogProducts.length / PRODUCTS_PAGE_SIZE),
+  );
+  const safeProductPage = Math.min(productPage, totalProductPages);
+  const visibleCatalogProducts = useMemo(() => {
+    if (showAllProducts || productSearch.trim()) return filteredCatalogProducts;
+    const start = (safeProductPage - 1) * PRODUCTS_PAGE_SIZE;
+    return filteredCatalogProducts.slice(start, start + PRODUCTS_PAGE_SIZE);
+  }, [filteredCatalogProducts, safeProductPage, showAllProducts, productSearch]);
+
+  const productsWithImages = useMemo(
+    () => products.filter((p) => Boolean(getProductImageSrc(p))),
+    [products],
+  );
+  const productsWithoutImages = useMemo(
+    () => products.filter((p) => !getProductImageSrc(p)),
+    [products],
+  );
+  const activeIntervals = useMemo(
+    () => intervals.filter((iv) => isIntervalActive(iv)),
+    [intervals],
+  );
+  const pendingSchedules = useMemo(
+    () => schedules.filter((s) => s.status === "pending"),
+    [schedules],
+  );
+
+  const selectedGroupProductsCount = selIds.length;
   const selectedGroupProductIds = useMemo(() => {
     const ids = new Set();
     selGroupIds.forEach((groupId) => {
@@ -359,8 +522,7 @@ export default function App() {
     [filteredGroupProducts.length],
   );
   const rangeFilteredGroupProducts = useMemo(
-    () =>
-      filterItemsByRanges(filteredGroupProducts, groupRanges, groupRangeFilter),
+    () => filterItemsByRanges(filteredGroupProducts, groupRanges, groupRangeFilter),
     [filteredGroupProducts, groupRanges, groupRangeFilter],
   );
   const visibleSelectedCount = useMemo(
@@ -368,18 +530,42 @@ export default function App() {
     [rangeFilteredBroadcastProducts, selected],
   );
 
+  const recentJobs = useMemo(() => {
+    const schedJobs = schedules.map((s) => ({
+      id: `sched-${s.id}`,
+      action: "Schedule",
+      target: s.channelName || s.channelId,
+      status:
+        s.status === "completed"
+          ? "succeeded"
+          : s.status === "completed_with_errors"
+            ? "partial"
+            : s.status,
+      done: s.sent || 0,
+      failed: s.failed || 0,
+      total: s.productIds?.length || 0,
+      by: "scheduler",
+      createdAt: s.finishedAt || s.createdAt || s.sendAt,
+    }));
+    const intJobs = intervals.map((iv) => ({
+      id: `int-${iv.id}`,
+      action: `Auto (${getIntervalSeconds(iv)}s)`,
+      target: `${iv.channelIds?.length || 0} channel(s)`,
+      status: isIntervalActive(iv) ? "active" : "stopped",
+      done: iv.sent || 0,
+      failed: iv.failed || 0,
+      total: (iv.productIds?.length || 0) + (iv.groupIds?.length || 0),
+      by: "auto-send",
+      createdAt: iv.lastRunAt || iv.createdAt,
+    }));
+    return [...schedJobs, ...intJobs]
+      .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime())
+      .slice(0, 8);
+  }, [schedules, intervals]);
+
   function notify(type, text) {
     setFlash({ type, text });
     setTimeout(() => setFlash(null), 4000);
-  }
-
-  function readFileAsDataUrl(file) {
-    return new Promise((res, rej) => {
-      const r = new FileReader();
-      r.onload = () => res(String(r.result || ""));
-      r.onerror = rej;
-      r.readAsDataURL(file);
-    });
   }
 
   function formatDateTime(value) {
@@ -391,19 +577,21 @@ export default function App() {
 
   function statusClass(status) {
     const s = String(status || "").toLowerCase();
-    if (s === "approved") return "status-approved";
-    if (s.includes("fail")) return "status-failed";
-    if (s === "issued") return "status-issued";
-    return "status-default";
+    if (s === "approved" || s === "succeeded" || s === "active") return "pill-green";
+    if (s.includes("fail") || s.includes("error")) return "pill-red";
+    if (s === "issued" || s === "pending" || s === "partial") return "pill-amber";
+    return "pill-slate";
   }
 
   async function loadAll() {
     setLoading(true);
-    const [p, ch, iv, grp] = await Promise.all([
+    const [p, ch, iv, grp, sc, sub] = await Promise.all([
       apiGetProducts(),
       apiGetChannels(),
       apiGetIntervals(),
       apiGetProductGroups(),
+      apiGetSchedules(),
+      apiGetSubscribers(),
     ]);
     if (p.ok) setProducts(p.products || []);
     if (ch.ok) {
@@ -415,10 +603,11 @@ export default function App() {
         list.forEach((c) => (next[c.channelIdNormalized] = true));
         return next;
       });
-      if (list.length)
-        setSubForm((s) => ({ ...s, channelId: list[0].channelIdNormalized }));
-      if (list.length)
-        setJoinForm((s) => ({ ...s, channelId: list[0].channelIdNormalized }));
+      if (list.length) {
+        setSubForm((s) => (s.channelId ? s : { ...s, channelId: list[0].channelIdNormalized }));
+        setJoinForm((s) => (s.channelId ? s : { ...s, channelId: list[0].channelIdNormalized }));
+        setScheduleForm((s) => (s.channelId ? s : { ...s, channelId: list[0].channelIdNormalized }));
+      }
     }
     if (iv.ok) setIntervals(iv.intervals || []);
     if (grp.ok) {
@@ -432,6 +621,8 @@ export default function App() {
         return next;
       });
     }
+    if (sc.ok) setSchedules(sc.schedules || []);
+    if (sub.ok) setSubscribers(sub.subscribers || []);
     setLoading(false);
   }
 
@@ -446,13 +637,15 @@ export default function App() {
     });
   }
 
+  async function refreshAll() {
+    await Promise.all([loadAll(), checkTg()]);
+    notify("success", "Synced with server");
+  }
+
   useEffect(() => {
     loadAll();
     checkTg();
-    const ping = setInterval(
-      () => apiTelegramCheck().catch(() => {}),
-      10 * 60 * 1000,
-    );
+    const ping = setInterval(() => apiHealthCheck().catch(() => {}), 10 * 60 * 1000);
     return () => clearInterval(ping);
   }, []);
 
@@ -476,17 +669,43 @@ export default function App() {
     setBroadcastRangeFilter({});
   }, [selGroupIds]);
 
+  useEffect(() => {
+    setProductPage(1);
+  }, [productSearch]);
+
+  function navigateTo(nextView) {
+    setView(nextView);
+    setMobileMenu(false);
+    if (nextView !== "add" && editId) {
+      setEditId("");
+      setForm(EMPTY);
+      setImageFile(null);
+      setImageBase64Override("");
+      setImageMimeOverride("");
+      setImageRemoved(false);
+    }
+  }
+
   async function handleImage(e) {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
     if (!file.type.startsWith("image/")) {
       notify("error", "Select an image file");
       return;
     }
+    const { url: dataUrl, mime } = await readOptimizedImage(file);
+    if (dataUrl.length > MAX_IMAGE_DATA_URL_CHARS) {
+      notify("error", "Image is too large (max ~9MB). Please pick a smaller file.");
+      return;
+    }
     if (imagePreview) URL.revokeObjectURL(imagePreview);
-    const url = URL.createObjectURL(file);
+    const previewUrl = URL.createObjectURL(file);
     setImageFile(file);
-    setImagePreview(url);
+    setImageBase64Override(dataUrl);
+    setImageMimeOverride(mime);
+    setImagePreview(previewUrl);
+    setImageRemoved(false);
     setForm((f) => ({
       ...f,
       imageUrl: "",
@@ -496,18 +715,25 @@ export default function App() {
   async function handleSubmit(e) {
     e.preventDefault();
     setSubmitting(true);
-    const payload = { ...form };
-    if (imageFile) {
-      payload.imageBase64 = await readFileAsDataUrl(imageFile);
-      payload.imageMime = imageFile.type;
+    const payload = {
+      name: form.name,
+      price: form.price,
+      details: form.details,
+    };
+
+    if (imageFile && imageBase64Override) {
+      payload.imageBase64 = imageBase64Override;
+      payload.imageMime = imageMimeOverride || imageFile.type;
       payload.imageFileName = imageFile.name;
+    } else if (imageRemoved) {
+      payload.imageUrl = "";
+    } else if (form.imageUrl && !form.imageUrl.startsWith("data:")) {
+      payload.imageUrl = form.imageUrl;
     }
-    let d;
-    if (editId) {
-      d = await apiUpdateProduct(editId, payload);
-    } else {
-      d = await apiAddProduct(payload);
-    }
+
+    const d = editId
+      ? await apiUpdateProduct(editId, payload)
+      : await apiAddProduct(payload);
     setSubmitting(false);
     if (!d.ok) {
       notify("error", d.error || "Failed");
@@ -517,7 +743,10 @@ export default function App() {
     if (imagePreview) URL.revokeObjectURL(imagePreview);
     setForm(EMPTY);
     setImageFile(null);
+    setImageBase64Override("");
+    setImageMimeOverride("");
     setImagePreview("");
+    setImageRemoved(false);
     setEditId("");
     await loadAll();
     setView("products");
@@ -529,11 +758,14 @@ export default function App() {
       name: p.name || "",
       price: p.price || "",
       details: p.details || "",
-      imageUrl: p.imageUrl || "",
+      imageUrl: getProductImageSrc(p),
     });
     if (imagePreview) URL.revokeObjectURL(imagePreview);
     setImageFile(null);
+    setImageBase64Override("");
+    setImageMimeOverride("");
     setImagePreview("");
+    setImageRemoved(false);
     setView("add");
   }
 
@@ -549,7 +781,7 @@ export default function App() {
       delete n[id];
       return n;
     });
-    notify("success", "Deleted");
+    notify("success", "Product deleted");
     loadAll();
   }
 
@@ -679,12 +911,54 @@ export default function App() {
       notify("error", d.error || "Failed");
       return;
     }
-    notify("success", `Auto-send every ${s}sec started`);
+    notify("success", `Auto-send every ${s}s started`);
     loadAll();
   }
 
-  async function stopAuto(id) {
-    await apiStopInterval(id);
+  async function toggleAuto(iv) {
+    if (isIntervalActive(iv)) {
+      await apiStopInterval(iv.id);
+      notify("success", "Auto-send paused");
+    } else {
+      await apiStartInterval(iv.id);
+      notify("success", "Auto-send started");
+    }
+    loadAll();
+  }
+
+  async function createSchedule(e) {
+    e.preventDefault();
+    if (!selIds.length) {
+      notify("error", "Select products first (in Products or Broadcast)");
+      return;
+    }
+    if (!scheduleForm.channelId || !scheduleForm.sendAt) {
+      notify("error", "Select a channel and date/time");
+      return;
+    }
+    setSavingSched(true);
+    const d = await apiCreateSchedule({
+      channelId: scheduleForm.channelId,
+      productIds: selIds,
+      sendAt: new Date(scheduleForm.sendAt).toISOString(),
+    });
+    setSavingSched(false);
+    if (!d.ok) {
+      notify("error", d.error || "Failed to schedule");
+      return;
+    }
+    setScheduleForm((s) => ({ ...s, sendAt: "" }));
+    notify("success", "Broadcast scheduled");
+    loadAll();
+  }
+
+  async function removeSchedule(id) {
+    const d = await apiDeleteSchedule(id);
+    if (!d.ok) {
+      notify("error", d.error || "Failed");
+      return;
+    }
+    notify("success", "Schedule removed");
     loadAll();
   }
 
@@ -697,7 +971,7 @@ export default function App() {
       return;
     }
     setChInput("");
-    notify("success", `Channel added`);
+    notify("success", "Channel added");
     loadAll();
   }
 
@@ -708,6 +982,7 @@ export default function App() {
       notify("error", d.error || "Failed");
       return;
     }
+    notify("success", "Channel removed");
     loadAll();
   }
 
@@ -729,6 +1004,7 @@ export default function App() {
     }
     setSubForm((s) => ({ ...s, rawNumbers: "" }));
     notify("success", `Saved ${d.inserted} numbers`);
+    loadAll();
   }
 
   function normalizeInviteRows(payload) {
@@ -759,7 +1035,10 @@ export default function App() {
         "",
       inviteLink: row?.inviteLink || row?.link || row?.url || "",
       status:
-        row?.status || row?.lifecycle || row?.state || (row?.inviteLink || row?.link ? "issued" : "n/a"),
+        row?.status ||
+        row?.lifecycle ||
+        row?.state ||
+        (row?.inviteLink || row?.link ? "issued" : "n/a"),
       expiresAt: row?.expiresAt || row?.expireAt || row?.expiryAt || "",
       approvedAt: row?.approvedAt || "",
       createdAt: row?.createdAt || "",
@@ -836,7 +1115,7 @@ export default function App() {
   async function downloadProductsPdf() {
     const sourceProducts = selIds.length
       ? products.filter((p) => selected[p.id])
-      : products;
+      : filteredCatalogProducts;
     if (!sourceProducts.length) {
       notify("error", "No products available to export");
       return;
@@ -847,7 +1126,7 @@ export default function App() {
       const generatedAt = new Date().toLocaleString();
       const imageCache = new Map();
       const rows = await mapWithConcurrency(sourceProducts, 3, async (product, index) => {
-        const imageUrl = String(product.imageUrl || "").trim();
+        const imageUrl = getProductImageSrc(product);
         if (imageUrl && !imageCache.has(imageUrl)) {
           imageCache.set(imageUrl, loadImageForTablePdf(imageUrl));
         }
@@ -901,522 +1180,914 @@ export default function App() {
     window.open(wa, "_blank", "noopener,noreferrer");
   }
 
-  const NAV = [
-    { id: "products", label: "Products", count: products.length },
-    {
-      id: "broadcast",
-      label: "Broadcast",
-      count: selIds.length + selGroupIds.length || null,
-    },
-    { id: "product-groups", label: "Product Groups", count: groups.length },
-    { id: "add", label: editId ? "Edit Product" : "Add Product" },
-    { id: "channels", label: "Channels", count: channels.length },
-  ];
+  const navCounts = {
+    products: products.length,
+    groups: groups.length,
+    selected: selIds.length + selGroupIds.length || null,
+    pendingSchedules: pendingSchedules.length || null,
+    channels: channels.length,
+  };
+
+  const currentMeta =
+    view === "add" && editId
+      ? { group: "Catalog", title: "Edit Product", sub: "Update product details and photo" }
+      : VIEW_META[view] || VIEW_META.dashboard;
+
+  const imgPct = products.length ? Math.round((productsWithImages.length / products.length) * 100) : 0;
+  const noImgPct = products.length ? Math.round((productsWithoutImages.length / products.length) * 100) : 0;
+  const activeIntPct = intervals.length ? Math.round((activeIntervals.length / intervals.length) * 100) : 0;
+  const schedPct = schedules.length ? Math.round((pendingSchedules.length / schedules.length) * 100) : 0;
+
+  const alerts = [];
+  if (!tg.loading && !tg.ok) {
+    alerts.push({
+      id: "tg-disconnected",
+      tone: "red",
+      text: tg.error || "Telegram bot is disconnected.",
+      actionLabel: "Channels",
+      actionView: "channels",
+    });
+  }
+  if (productsWithoutImages.length > 0) {
+    alerts.push({
+      id: "missing-images",
+      tone: "amber",
+      text: `${productsWithoutImages.length} product(s) currently have no image.`,
+      actionLabel: "View products",
+      actionView: "products",
+    });
+  }
 
   return (
-    <div className="root">
-      {/* HEADER */}
-      <header className="header">
-        <div className="header-inner">
-          <div className="logo">
-            {/* <span className="logo-gem">Logo</span> */}
-            <div className="logo-text">
-              {/* <span className="logo-title">Starlink Jewels</span> */}
-              <span className="logo-sub"> Dashboard</span>
-            </div>
+    <div className="app-shell">
+      {mobileMenu && <div className="sb-backdrop" onClick={() => setMobileMenu(false)} />}
+
+      {/* ── SIDEBAR ── */}
+      <aside className={`sidebar${mobileMenu ? " sidebar-open" : ""}`}>
+        <div className="sb-brand">
+          <div className="sb-logo">
+            <Icon name="brand" size={18} />
           </div>
-
-          <nav className="nav">
-            {NAV.map((n) => (
-              <button
-                key={n.id}
-                className={`nav-btn${view === n.id ? " nav-active" : ""}`}
-                onClick={() => {
-                  setView(n.id);
-                  if (n.id !== "add" && editId) {
-                    setEditId("");
-                    setForm(EMPTY);
-                  }
-                }}
-              >
-                {n.label}
-                {n.count != null && (
-                  <span className="nav-badge">{n.count}</span>
-                )}
-              </button>
-            ))}
-          </nav>
-
-          <div className="hd-right">
-            <div className={`tg-pill${tg.ok ? " tg-ok" : ""}`}>
-              <span className="tg-dot"></span>
-              <span>
-                {tg.loading
-                  ? "Checking..."
-                  : tg.ok
-                    ? `@${tg.user}`
-                    : "Disconnected"}
-              </span>
-              <button onClick={checkTg} className="tg-refresh">
-                 ↻
-              </button>
-            </div>
+          <div className="sb-brand-text">
+            <span className="sb-title">Zaiko Enterprise</span>
+            <span className="sb-sub">Broadcast portal</span>
           </div>
+          <button className="sb-close" onClick={() => setMobileMenu(false)} aria-label="Close menu">
+            <Icon name="close" size={16} />
+          </button>
         </div>
-      </header>
 
-      {/* FLASH */}
-      {flash && (
-        <div
-          className={`flash flash-${flash.type}`}
-          onClick={() => setFlash(null)}
-        >
-          {flash.type === "success" ? "Success:" : "Error:"} {flash.text}
-        </div>
-      )}
-
-      {/* MAIN */}
-      <main className="main">
-        {/* PRODUCTS */}
-        {view === "products" && (
-          <section>
-            <div className="page-head">
-              <div>
-                <h1>Product Catalog</h1>
-                <p className="sub">
-                  {products.length} products
-                  {selIds.length ? ` - ${selIds.length} selected` : ""}
-                </p>
-              </div>
-              <div className="head-actions">
-                <button
-                  className="btn-secondary"
-                  onClick={downloadProductsPdf}
-                  disabled={products.length === 0 || downloadingPdf}
-                >
-                  {downloadingPdf
-                    ? "Preparing PDF..."
-                    : `Download PDF${selIds.length ? ` (${selIds.length})` : ""}`}
-                </button>
-                {selIds.length > 0 && (
+        <nav className="sb-nav">
+          {NAV_GROUPS.map((group) => (
+            <div key={group.title} className="sb-group">
+              <div className="sb-group-title">{group.title}</div>
+              {group.items.map((item) => {
+                const count = item.countKey ? navCounts[item.countKey] : null;
+                const active = view === item.id;
+                return (
                   <button
-                    className="btn-primary"
-                    onClick={() => setView("broadcast")}
+                    key={item.id}
+                    className={`sb-item${active ? " sb-item-active" : ""}`}
+                    onClick={() => navigateTo(item.id)}
                   >
-                    Broadcast {selIds.length} to selected channels
+                    <span className="sb-item-icon">
+                      <Icon name={item.icon} size={15} />
+                    </span>
+                    <span className="sb-item-label">{item.label}</span>
+                    {count != null && <span className="sb-badge">{count}</span>}
                   </button>
-                )}
-                <button
-                  className="btn-secondary"
-                  onClick={() => {
-                    if (imagePreview) URL.revokeObjectURL(imagePreview);
-                    setEditId("");
-                    setForm(EMPTY);
-                    setImageFile(null);
-                    setImagePreview("");
-                    setView("add");
-                  }}
-                >
-                  + Add Product
-                </button>
-              </div>
+                );
+              })}
+            </div>
+          ))}
+        </nav>
+      </aside>
+
+      {/* ── WORKSPACE ── */}
+      <div className="workspace">
+        <header className="topbar">
+          <div className="tb-left">
+            <button className="tb-menu-btn" onClick={() => setMobileMenu(true)} aria-label="Open menu">
+              <Icon name="menu" size={18} />
+            </button>
+            <div className="breadcrumb">
+              <span className="bc-muted">{currentMeta.group}</span>
+              <span className="bc-sep">›</span>
+              <span className="bc-curr">{currentMeta.title}</span>
+            </div>
+          </div>
+
+          <div className="tb-right">
+            <button
+              className={`live-pill${tg.ok ? " live-ok" : " live-warn"}`}
+              onClick={checkTg}
+              title={tg.ok ? `Connected as @${tg.user}` : tg.error || "Check bot status"}
+            >
+              <span className="live-dot" />
+              <span>{tg.loading ? "Checking" : tg.ok ? "Live" : "Offline"}</span>
+            </button>
+
+            <button className="cta-pill" onClick={() => navigateTo("broadcast")}>
+              <Icon name="broadcast" size={14} />
+              <span>{selIds.length ? `Broadcast (${selIds.length})` : "Broadcast now"}</span>
+            </button>
+
+            <div className="user-pill">
+              <span className="user-avatar">ZE</span>
+              <span className="user-name">{tg.user ? `@${tg.user}` : "Zaiko Admin"}</span>
+              <span className="role-tag">admin</span>
             </div>
 
-            {loading ? (
-              <div className="center-state">
-                <div className="spin"></div>
+            <button className="sync-btn" onClick={refreshAll} title="Sync server data">
+              <Icon name="refresh" size={14} />
+              <span>Sync</span>
+            </button>
+          </div>
+        </header>
+
+        {flash && (
+          <div className={`flash flash-${flash.type}`} onClick={() => setFlash(null)}>
+            <span>{flash.type === "success" ? "✓" : "✕"}</span>
+            <span>{flash.text}</span>
+          </div>
+        )}
+
+        <main className="main-content">
+          {/* ── DASHBOARD ── */}
+          {view === "dashboard" && (
+            <section className="page-section">
+              <div className="page-head">
+                <div>
+                  <h1 className="page-title">Dashboard</h1>
+                  <p className="page-sub">Catalog &amp; Telegram overview · updating live</p>
+                </div>
               </div>
-            ) : products.length === 0 ? (
-              <div className="center-state">
-                <p className="empty-icon">No products</p>
-                <h2>No products yet</h2>
-                <p className="sub">
-                  Start by adding your first jewellery product
-                </p>
-                <button
-                  className="btn-primary mt"
-                  onClick={() => setView("add")}
-                >
-                  + Add Product
-                </button>
+
+              <div className="kpi-grid">
+                <div className="kpi-card" onClick={() => navigateTo("products")}>
+                  <div className="kpi-top">
+                    <span className="dot dot-slate" />
+                    <span>Total Products</span>
+                  </div>
+                  <div className="kpi-val">{products.length}</div>
+                  <div className="kpi-bar">
+                    <div className="kpi-fill fill-slate" style={{ width: products.length ? "100%" : "0%" }} />
+                  </div>
+                  <div className="kpi-foot">Whole catalog</div>
+                </div>
+
+                <div className="kpi-card" onClick={() => navigateTo("products")}>
+                  <div className="kpi-top">
+                    <span className="dot dot-green" />
+                    <span>With Images</span>
+                  </div>
+                  <div className="kpi-val val-green">{productsWithImages.length}</div>
+                  <div className="kpi-bar">
+                    <div className="kpi-fill fill-green" style={{ width: `${imgPct}%` }} />
+                  </div>
+                  <div className="kpi-foot">{imgPct}%</div>
+                </div>
+
+                <div className="kpi-card" onClick={() => navigateTo("products")}>
+                  <div className="kpi-top">
+                    <span className="dot dot-red" />
+                    <span>No Image</span>
+                  </div>
+                  <div className="kpi-val val-red">{productsWithoutImages.length}</div>
+                  <div className="kpi-bar">
+                    <div className="kpi-fill fill-red" style={{ width: `${noImgPct}%` }} />
+                  </div>
+                  <div className="kpi-foot">{noImgPct}%</div>
+                </div>
+
+                <div className="kpi-card" onClick={() => navigateTo("product-groups")}>
+                  <div className="kpi-top">
+                    <span className="dot dot-slate" />
+                    <span>Product Groups</span>
+                  </div>
+                  <div className="kpi-val">{groups.length}</div>
+                  <div className="kpi-bar">
+                    <div className="kpi-fill fill-slate" style={{ width: groups.length ? "100%" : "0%" }} />
+                  </div>
+                  <div className="kpi-foot">Collections</div>
+                </div>
+
+                <div className="kpi-card" onClick={() => navigateTo("broadcast")}>
+                  <div className="kpi-top">
+                    <span className="dot dot-blue" />
+                    <span>Active Auto-Sends</span>
+                  </div>
+                  <div className="kpi-val val-blue">{activeIntervals.length}</div>
+                  <div className="kpi-bar">
+                    <div className="kpi-fill fill-blue" style={{ width: `${activeIntPct}%` }} />
+                  </div>
+                  <div className="kpi-foot">{activeIntPct}%</div>
+                </div>
+
+                <div className="kpi-card" onClick={() => navigateTo("schedules")}>
+                  <div className="kpi-top">
+                    <span className="dot dot-amber" />
+                    <span>Scheduled Jobs</span>
+                  </div>
+                  <div className="kpi-val val-amber">{pendingSchedules.length}</div>
+                  <div className="kpi-bar">
+                    <div className="kpi-fill fill-amber" style={{ width: `${schedPct}%` }} />
+                  </div>
+                  <div className="kpi-foot">{schedPct}%</div>
+                </div>
+
+                <div className="kpi-card" onClick={() => navigateTo("channels")}>
+                  <div className="kpi-top">
+                    <span className="dot dot-sky" />
+                    <span>Channels</span>
+                  </div>
+                  <div className="kpi-val val-sky">{channels.length}</div>
+                  <div className="kpi-bar">
+                    <div className="kpi-fill fill-sky" style={{ width: channels.length ? "100%" : "0%" }} />
+                  </div>
+                  <div className="kpi-foot">{subscribers.length} subscribers</div>
+                </div>
               </div>
-            ) : (
-              <>
-                <div className="sel-bar">
+
+              <div className="dash-two">
+                <div className="panel">
+                  <div className="panel-head">
+                    <h2>Open alerts</h2>
+                    <button className="link-btn" onClick={() => navigateTo("channels")}>
+                      Channels
+                    </button>
+                  </div>
+                  {alerts.length === 0 ? (
+                    <p className="panel-empty">No open alerts.</p>
+                  ) : (
+                    <div className="alert-list">
+                      {alerts.map((a) => (
+                        <div key={a.id} className="alert-row">
+                          <span className={`dot ${a.tone === "red" ? "dot-red" : "dot-amber"}`} />
+                          <span className="alert-text">{a.text}</span>
+                          <button className="link-btn" onClick={() => navigateTo(a.actionView)}>
+                            {a.actionLabel}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="panel">
+                  <div className="panel-head">
+                    <h2>Next scheduled jobs</h2>
+                    <button className="link-btn" onClick={() => navigateTo("schedules")}>
+                      Schedules
+                    </button>
+                  </div>
+                  {pendingSchedules.length === 0 ? (
+                    <p className="panel-empty">Nothing scheduled.</p>
+                  ) : (
+                    <div className="alert-list">
+                      {pendingSchedules.slice(0, 4).map((sc) => (
+                        <div key={sc.id} className="alert-row">
+                          <span className="dot dot-amber" />
+                          <span className="alert-text">
+                            {sc.channelName || sc.channelId} · {sc.productIds?.length || 0} product(s)
+                          </span>
+                          <span className="muted-xs">{formatDateTime(sc.sendAt)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="panel">
+                <div className="panel-head">
+                  <h2>Auto-sends in progress</h2>
+                  <button className="link-btn" onClick={() => navigateTo("broadcast")}>
+                    Broadcast
+                  </button>
+                </div>
+                {activeIntervals.length === 0 ? (
+                  <p className="panel-empty">No auto-send in progress.</p>
+                ) : (
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Interval</th>
+                          <th>Targets</th>
+                          <th>Status</th>
+                          <th>Sent / failed</th>
+                          <th>Last run</th>
+                          <th></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {activeIntervals.map((iv) => (
+                          <tr key={iv.id}>
+                            <td className="link-cell">Every {getIntervalSeconds(iv)}s</td>
+                            <td>
+                              {iv.productIds?.length || 0} product(s), {iv.groupIds?.length || 0} group(s) →{" "}
+                              {iv.channelIds?.length || 0} channel(s)
+                            </td>
+                            <td>
+                              <span className="status-pill pill-green">active</span>
+                            </td>
+                            <td>
+                              {iv.sent || 0} / {iv.failed || 0}
+                            </td>
+                            <td className="muted-cell">{formatDateTime(iv.lastRunAt || iv.createdAt)}</td>
+                            <td className="align-right">
+                              <button className="btn-ghost-sm" onClick={() => toggleAuto(iv)}>
+                                Stop
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              <div className="dash-two">
+                <div className="panel">
+                  <div className="panel-head">
+                    <h2>Catalog snapshot ({products.length})</h2>
+                    <button className="link-btn" onClick={() => navigateTo("products")}>
+                      All products
+                    </button>
+                  </div>
+                  {products.length === 0 ? (
+                    <p className="panel-empty">No products added yet.</p>
+                  ) : (
+                    <div className="table-wrap">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Product</th>
+                            <th>Price</th>
+                            <th>Image</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {products.slice(0, 6).map((p) => {
+                            const hasPhoto = Boolean(getProductImageSrc(p));
+                            return (
+                              <tr key={p.id}>
+                                <td>
+                                  <button className="link-btn-inline" onClick={() => openEdit(p)}>
+                                    <span className={`dot ${hasPhoto ? "dot-green" : "dot-red"}`} />
+                                    <span>{p.name}</span>
+                                  </button>
+                                </td>
+                                <td>{p.price || "—"}</td>
+                                <td className="muted-cell">{hasPhoto ? "attached" : "missing"}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                <div className="panel">
+                  <div className="panel-head">
+                    <h2>Recent jobs</h2>
+                    <button className="link-btn" onClick={() => navigateTo("schedules")}>
+                      All jobs
+                    </button>
+                  </div>
+                  {recentJobs.length === 0 ? (
+                    <p className="panel-empty">No broadcast jobs yet.</p>
+                  ) : (
+                    <div className="table-wrap">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Action</th>
+                            <th>Target</th>
+                            <th>Status</th>
+                            <th>Done / failed / total</th>
+                            <th>By</th>
+                            <th>Created</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {recentJobs.map((job) => (
+                            <tr key={job.id}>
+                              <td className="link-cell">{job.action}</td>
+                              <td>{job.target}</td>
+                              <td>
+                                <span className={`status-pill ${statusClass(job.status)}`}>
+                                  {job.status}
+                                </span>
+                              </td>
+                              <td>
+                                {job.done} / {job.failed} / {job.total}
+                              </td>
+                              <td>{job.by}</td>
+                              <td className="muted-cell">{formatDateTime(job.createdAt)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* ── PRODUCTS ── */}
+          {view === "products" && (
+            <section className="page-section">
+              <div className="page-head">
+                <div>
+                  <h1 className="page-title">Product Catalog</h1>
+                  <p className="page-sub">
+                    {products.length} products
+                    {productSearch.trim() ? ` · ${filteredCatalogProducts.length} matching` : ""}
+                    {selIds.length ? ` · ${selIds.length} selected` : ""}
+                  </p>
+                </div>
+                <div className="head-actions">
                   <button
-                    className="btn-text"
-                    onClick={() => {
-                      const n = {};
-                      products.forEach((p) => (n[p.id] = true));
-                      setSelected(n);
-                    }}
+                    className="btn-secondary inline-flex-btn"
+                    onClick={downloadProductsPdf}
+                    disabled={products.length === 0 || downloadingPdf}
                   >
-                    Select all
+                    <Icon name="download" size={14} />
+                    <span>
+                      {downloadingPdf
+                        ? "Preparing PDF..."
+                        : `Download PDF${selIds.length ? ` (${selIds.length})` : ""}`}
+                    </span>
                   </button>
                   {selIds.length > 0 && (
+                    <button className="btn-primary" onClick={() => navigateTo("broadcast")}>
+                      Broadcast {selIds.length} →
+                    </button>
+                  )}
+                  <button
+                    className="btn-primary"
+                    onClick={() => {
+                      if (imagePreview) URL.revokeObjectURL(imagePreview);
+                      setEditId("");
+                      setForm(EMPTY);
+                      setImageFile(null);
+                      setImageBase64Override("");
+                      setImageMimeOverride("");
+                      setImagePreview("");
+                      setImageRemoved(false);
+                      setView("add");
+                    }}
+                  >
+                    + Add Product
+                  </button>
+                </div>
+              </div>
+
+              <div className="toolbar-panel">
+                <div className="search-box">
+                  <Icon name="search" size={15} />
+                  <input
+                    type="search"
+                    placeholder="Search products by name, price, or details..."
+                    value={productSearch}
+                    onChange={(e) => setProductSearch(e.target.value)}
+                  />
+                  {productSearch && (
                     <button
-                      className="btn-text"
-                      onClick={() => setSelected({})}
+                      type="button"
+                      className="search-clear"
+                      onClick={() => setProductSearch("")}
+                      aria-label="Clear search"
                     >
-                      Clear
+                      <Icon name="close" size={14} />
                     </button>
                   )}
                 </div>
-                <div className="grid">
-                  {products.map((p) => (
-                    <div
-                      key={p.id}
-                      className={`card${selected[p.id] ? " card-sel" : ""}`}
-                      onClick={() =>
-                        setSelected((s) => ({ ...s, [p.id]: !s[p.id] }))
-                      }
-                    >
-                      {selected[p.id] && <div className="card-tick">Selected</div>}
-                      <img
-                        src={
-                          p.imageUrl ||
-                          "https://placehold.co/400x300/f8fafc/cbd5e1?text=No+Image"
-                        }
-                        alt={p.name}
-                        className="card-img"
-                        onError={(e) => {
-                          e.target.src =
-                            "https://placehold.co/400x300/f8fafc/cbd5e1?text=No+Image";
-                        }}
-                      />
-                      <div className="card-body">
-                        <h3 className="card-name">{p.name}</h3>
-                        {p.price && <p className="card-price">{p.price}</p>}
-                        {p.details && <p className="card-desc">{p.details}</p>}
-                      </div>
-                      <div
-                        className="card-foot"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <button
-                          className="foot-edit"
-                          onClick={() => openEdit(p)}
-                        >
-                          Edit
-                        </button>
-                        <button
-                          className="foot-del"
-                          onClick={() => deleteProduct(p.id)}
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </>
-            )}
-          </section>
-        )}
 
-        {/* PRODUCT GROUPS */}
-        {view === "product-groups" && (
-          <section>
-            <div className="page-head">
-              <div>
-                <h1>Product Groups</h1>
-                <p className="sub">{groups.length} group(s)</p>
-              </div>
-              <div className="head-actions">
-                <button className="btn-primary" onClick={openCreateGroup}>
-                  + Create Group
-                </button>
-              </div>
-            </div>
-
-            {groups.length === 0 ? (
-              <div className="center-state">
-                <p className="empty-icon"></p>
-                <h2>No product groups yet</h2>
-                <p className="sub">
-                  Create groups to reuse product selections quickly.
-                </p>
-                <button className="btn-primary mt" onClick={openCreateGroup}>
-                  + Create Group
-                </button>
-              </div>
-            ) : (
-              <div className="group-list">
-                {groups.map((group) => {
-                  const productIds = group.productIds || [];
-                  const previewNames = productIds
-                    .map((pid) => productById[pid]?.name)
-                    .filter(Boolean)
-                    .slice(0, 3);
-
-                  return (
-                    <div key={group.id} className="group-row">
-                      <div className="group-main">
-                        <h3>{group.name || "Untitled Group"}</h3>
-                        <p className="sub">
-                          {productIds.length} selected product(s)
-                        </p>
-                        {previewNames.length > 0 && (
-                          <p className="group-preview">
-                            {previewNames.join(", ")}
-                          </p>
-                        )}
-                      </div>
-                      <div className="group-actions">
-                        <button
-                          className="btn-secondary btn-sm"
-                          onClick={() => openEditGroup(group)}
-                        >
-                          Edit
-                        </button>
-                        <button
-                          className="rm-btn"
-                          onClick={() => removeGroup(group.id)}
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-        )}
-
-        {/* BROADCAST */}
-        {view === "broadcast" && (
-          <section>
-            <div className="page-head">
-              <div>
-                <h1>Broadcast</h1>
-                <p className="sub">
-                  Send products/groups to your Telegram channels
-                </p>
-              </div>
-            </div>
-
-            {channels.length === 0 ? (
-              <div className="center-state">
-                <p className="empty-icon">Channels</p>
-                <h2>No channels connected</h2>
-                <button
-                  className="btn-primary mt"
-                  onClick={() => setView("channels")}
-                >
-                  Add Channel
-                </button>
-              </div>
-            ) : (
-              <div className="bc-layout">
-                <div className="bc-col bc-col-sticky">
-                  <div className="bc-card">
-                    <h3 className="bc-title">Send Now</h3>
-                    <div className="sum-row">
-                      <span className="sub">Resolved products</span>
-                      <strong>{selectedGroupProductsCount}</strong>
-                    </div>
-                    <div className="sum-row">
-                      <span className="sub">Selected groups</span>
-                      <strong>{selGroupIds.length}</strong>
-                    </div>
-                    <div className="sum-row">
-                      <span className="sub">Selected channels</span>
-                      <strong>{selChIds.length}</strong>
-                    </div>
-                    {progress > 0 && (
-                      <div className="prog mt4">
-                        <div
-                          className="prog-fill"
-                          style={{ width: progress + "%" }}
-                        ></div>
-                      </div>
-                    )}
-                    <button
-                      className="btn-send mt"
-                      onClick={sendNow}
-                      disabled={sending || !canSendOrSchedule}
-                    >
-                      {sending
-                        ? `Sending... ${Math.round(progress)}%`
-                        : `Send ${selectedGroupProductsCount || ""} Product${selectedGroupProductsCount !== 1 ? "s" : ""} Now`}
+                <div className="sel-bar">
+                  <button
+                    className="link-btn"
+                    onClick={() => {
+                      const n = { ...selected };
+                      visibleCatalogProducts.forEach((p) => (n[p.id] = true));
+                      setSelected(n);
+                    }}
+                  >
+                    Select visible ({visibleCatalogProducts.length})
+                  </button>
+                  <button
+                    className="link-btn"
+                    onClick={() => {
+                      const n = {};
+                      filteredCatalogProducts.forEach((p) => (n[p.id] = true));
+                      setSelected(n);
+                    }}
+                  >
+                    Select all ({filteredCatalogProducts.length})
+                  </button>
+                  {selIds.length > 0 && (
+                    <button className="link-btn" onClick={() => setSelected({})}>
+                      Clear ({selIds.length})
                     </button>
+                  )}
+                </div>
+              </div>
+
+              {loading ? (
+                <div className="panel center-state">
+                  <div className="spin" />
+                </div>
+              ) : filteredCatalogProducts.length === 0 ? (
+                <div className="panel center-state">
+                  <p className="empty-icon">📦</p>
+                  <h2>{products.length === 0 ? "No products yet" : "No matching products"}</h2>
+                  <p className="page-sub">
+                    {products.length === 0
+                      ? "Start by adding your first product"
+                      : "Try clearing or changing your search keyword"}
+                  </p>
+                  {products.length === 0 ? (
+                    <button className="btn-primary mt" onClick={() => navigateTo("add")}>
+                      + Add Product
+                    </button>
+                  ) : (
+                    <button className="btn-secondary mt" onClick={() => setProductSearch("")}>
+                      Clear search
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div className="prod-grid">
+                    {visibleCatalogProducts.map((p) => {
+                      const imgSrc = getProductImageSrc(p);
+                      return (
+                        <div
+                          key={p.id}
+                          className={`prod-card${selected[p.id] ? " prod-card-sel" : ""}`}
+                          onClick={() => setSelected((s) => ({ ...s, [p.id]: !s[p.id] }))}
+                        >
+                          {selected[p.id] && <div className="card-tick">✓</div>}
+                          <img
+                            src={
+                              imgSrc ||
+                              "https://placehold.co/400x300/f1f5f9/94a3b8?text=No+Image"
+                            }
+                            alt={p.name}
+                            className="card-img"
+                            loading="lazy"
+                            decoding="async"
+                            onError={(e) => {
+                              e.currentTarget.onerror = null;
+                              e.currentTarget.src =
+                                "https://placehold.co/400x300/f1f5f9/94a3b8?text=No+Image";
+                            }}
+                          />
+                          <div className="card-body">
+                            <h3 className="card-name">{p.name}</h3>
+                            {p.price && <p className="card-price">{p.price}</p>}
+                            {p.details && <p className="card-desc">{p.details}</p>}
+                          </div>
+                          <div className="card-foot" onClick={(e) => e.stopPropagation()}>
+                            <button className="foot-edit" onClick={() => openEdit(p)}>
+                              Edit
+                            </button>
+                            <button className="foot-del" onClick={() => deleteProduct(p.id)}>
+                              Delete
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
 
-                  <div className="bc-card">
-                    <h3 className="bc-title">Select Channels</h3>
-                    <div className="chip-wrap">
-                      {channels.map((c) => (
+                  {!productSearch.trim() && filteredCatalogProducts.length > PRODUCTS_PAGE_SIZE && (
+                    <div className="pagination-bar">
+                      <span className="muted-sm">
+                        {showAllProducts
+                          ? `Showing all ${filteredCatalogProducts.length} products`
+                          : `Showing ${(safeProductPage - 1) * PRODUCTS_PAGE_SIZE + 1}–${Math.min(
+                              safeProductPage * PRODUCTS_PAGE_SIZE,
+                              filteredCatalogProducts.length,
+                            )} of ${filteredCatalogProducts.length}`}
+                      </span>
+                      <div className="head-actions">
+                        {!showAllProducts && (
+                          <>
+                            <button
+                              className="btn-secondary btn-sm"
+                              disabled={safeProductPage <= 1}
+                              onClick={() => setProductPage((p) => Math.max(1, p - 1))}
+                            >
+                              Prev
+                            </button>
+                            <span className="muted-sm">
+                              Page {safeProductPage} / {totalProductPages}
+                            </span>
+                            <button
+                              className="btn-secondary btn-sm"
+                              disabled={safeProductPage >= totalProductPages}
+                              onClick={() =>
+                                setProductPage((p) => Math.min(totalProductPages, p + 1))
+                              }
+                            >
+                              Next
+                            </button>
+                          </>
+                        )}
                         <button
-                          key={c.id}
-                          className={`chip${selCh[c.channelIdNormalized] ? " chip-on" : ""}`}
-                          onClick={() =>
-                            setSelCh((s) => ({
-                              ...s,
-                              [c.channelIdNormalized]:
-                                !s[c.channelIdNormalized],
-                            }))
-                          }
+                          className="link-btn"
+                          onClick={() => setShowAllProducts((v) => !v)}
                         >
-                          {selCh[c.channelIdNormalized] ? "Selected: " : ""}
-                          {c.chatTitle || c.name}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="bc-card">
-                    <div className="bc-head-row">
-                      <h3 className="bc-title">
-                        Select Groups ({selGroupIds.length}/{groups.length})
-                      </h3>
-                      <div className="bc-btns">
-                        <button
-                          className="btn-text"
-                          onClick={() => {
-                            const next = {};
-                            groups.forEach((g) => {
-                              next[g.id] = true;
-                            });
-                            setSelGroups(next);
-                          }}
-                        >
-                          All
-                        </button>
-                        <button
-                          className="btn-text"
-                          onClick={() => setSelGroups({})}
-                        >
-                          None
+                          {showAllProducts ? "Paginate (60)" : "Show all"}
                         </button>
                       </div>
                     </div>
-                    {groups.length === 0 ? (
-                      <p className="sub">
-                        No groups yet. Create one from Product Groups page.
-                      </p>
-                    ) : (
-                      <div className="chip-wrap">
-                        {groups.map((group) => (
+                  )}
+                </>
+              )}
+            </section>
+          )}
+
+          {/* ── PRODUCT GROUPS ── */}
+          {view === "product-groups" && (
+            <section className="page-section">
+              <div className="page-head">
+                <div>
+                  <h1 className="page-title">Product Groups</h1>
+                  <p className="page-sub">{groups.length} group(s)</p>
+                </div>
+                <div className="head-actions">
+                  <button className="btn-primary" onClick={openCreateGroup}>
+                    + Create Group
+                  </button>
+                </div>
+              </div>
+
+              {groups.length === 0 ? (
+                <div className="panel center-state">
+                  <p className="empty-icon">🗂️</p>
+                  <h2>No product groups yet</h2>
+                  <p className="page-sub">Create groups to reuse product selections quickly.</p>
+                  <button className="btn-primary mt" onClick={openCreateGroup}>
+                    + Create Group
+                  </button>
+                </div>
+              ) : (
+                <div className="group-list">
+                  {groups.map((group) => {
+                    const productIds = group.productIds || [];
+                    const previewNames = productIds
+                      .map((pid) => productById[pid]?.name)
+                      .filter(Boolean)
+                      .slice(0, 3);
+
+                    return (
+                      <div key={group.id} className="panel group-row">
+                        <div className="group-main">
+                          <h3>{group.name || "Untitled Group"}</h3>
+                          <p className="page-sub">{productIds.length} selected product(s)</p>
+                          {previewNames.length > 0 && (
+                            <p className="group-preview">{previewNames.join(", ")}</p>
+                          )}
+                        </div>
+                        <div className="group-actions">
                           <button
-                            key={group.id}
-                            className={`chip${selGroups[group.id] ? " chip-on" : ""}`}
+                            className="btn-secondary btn-sm"
+                            onClick={() => openEditGroup(group)}
+                          >
+                            Edit
+                          </button>
+                          <button className="rm-btn" onClick={() => removeGroup(group.id)}>
+                            Delete
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* ── BROADCAST ── */}
+          {view === "broadcast" && (
+            <section className="page-section">
+              <div className="page-head">
+                <div>
+                  <h1 className="page-title">Broadcast</h1>
+                  <p className="page-sub">Send products/groups to your Telegram channels</p>
+                </div>
+              </div>
+
+              {channels.length === 0 ? (
+                <div className="panel center-state">
+                  <p className="empty-icon">📡</p>
+                  <h2>No channels connected</h2>
+                  <button className="btn-primary mt" onClick={() => navigateTo("channels")}>
+                    Add Channel
+                  </button>
+                </div>
+              ) : (
+                <div className="bc-layout">
+                  <div className="bc-col bc-col-sticky">
+                    <div className="panel">
+                      <div className="panel-head">
+                        <h2>Send Now</h2>
+                      </div>
+                      <div className="sum-row">
+                        <span className="muted-sm">Resolved products</span>
+                        <strong>{selectedGroupProductsCount}</strong>
+                      </div>
+                      <div className="sum-row">
+                        <span className="muted-sm">Selected groups</span>
+                        <strong>{selGroupIds.length}</strong>
+                      </div>
+                      <div className="sum-row">
+                        <span className="muted-sm">Selected channels</span>
+                        <strong>{selChIds.length}</strong>
+                      </div>
+                      {progress > 0 && (
+                        <div className="prog mt4">
+                          <div className="prog-fill" style={{ width: `${progress}%` }} />
+                        </div>
+                      )}
+                      <button
+                        className="btn-send mt"
+                        onClick={sendNow}
+                        disabled={sending || !canSendOrSchedule}
+                      >
+                        {sending
+                          ? `Sending... ${Math.round(progress)}%`
+                          : `Send ${selectedGroupProductsCount || ""} Product${selectedGroupProductsCount !== 1 ? "s" : ""} Now`}
+                      </button>
+                    </div>
+
+                    <div className="panel">
+                      <div className="panel-head">
+                        <h2>Select Channels</h2>
+                      </div>
+                      <div className="chip-wrap">
+                        {channels.map((c) => (
+                          <button
+                            key={c.id}
+                            className={`chip${selCh[c.channelIdNormalized] ? " chip-on" : ""}`}
                             onClick={() =>
-                              setSelGroups((prev) => ({
-                                ...prev,
-                                [group.id]: !prev[group.id],
+                              setSelCh((s) => ({
+                                ...s,
+                                [c.channelIdNormalized]: !s[c.channelIdNormalized],
                               }))
                             }
                           >
-                            {selGroups[group.id] ? "Selected: " : ""}
-                            {group.name}
+                            {selCh[c.channelIdNormalized] ? "✓ " : ""}
+                            {c.chatTitle || c.name}
                           </button>
                         ))}
                       </div>
-                    )}
-                  </div>
-
-                  <div className="bc-card">
-                    <h3 className="bc-title">Create Interval</h3>
-                    <div className="auto-row">
-                      <span className="sub">Every</span>
-                      <input
-                        className="num-input"
-                        type="number"
-                        min="3"
-                        value={seconds}
-                        onChange={(e) => setSeconds(e.target.value)}
-                      />
-                      <span className="sub">seconds</span>
-                      <button
-                        className="btn-secondary btn-sm"
-                        onClick={startAuto}
-                        disabled={
-                          savingInt || !canSendOrSchedule || Number(seconds) < 3
-                        }
-                      >
-                        {savingInt ? "..." : "Start"}
-                      </button>
                     </div>
-                    <p className="sub mt4">Minimum interval is 3 seconds.</p>
-                    {intervals.length > 0 && (
-                      <div className="int-list">
-                        {intervals.map((iv) => (
-                          <div key={iv.id} className="int-row">
-                            <span>
-                              Every{" "}
-                              {Math.max(
-                                3,
-                                Math.round(
-                                  iv.everySeconds ||
-                                    (iv.everyMinutes || 0) * 60,
-                                ),
-                              )}
-                              sec -{" "}
-                              {(iv.productIds?.length || 0) +
-                                (iv.groupIds?.length || 0)}{" "}
-                              selections
-                            </span>
-                            <span
-                              className={`badge${iv.active ? " badge-on" : ""}`}
-                            >
-                              {iv.active ? "Active" : "Paused"}
-                            </span>
-                            <button
-                              className="btn-text"
-                              onClick={() => stopAuto(iv.id)}
-                            >
-                              Stop
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
 
-                <div className="bc-col bc-col-wide">
-                  <div className="bc-card">
-                    <div className="bc-head-row">
-                      <h3 className="bc-title">
-                        Select Products ({visibleSelectedCount}/{rangeFilteredBroadcastProducts.length})
-                      </h3>
+                    <div className="panel">
+                      <div className="panel-head">
+                        <h2>
+                          Select Groups ({selGroupIds.length}/{groups.length})
+                        </h2>
+                        <div className="bc-btns">
+                          <button
+                            className="link-btn"
+                            onClick={() => {
+                              const next = {};
+                              groups.forEach((g) => {
+                                next[g.id] = true;
+                              });
+                              setSelGroups(next);
+                            }}
+                          >
+                            All
+                          </button>
+                          <button className="link-btn" onClick={() => setSelGroups({})}>
+                            None
+                          </button>
+                        </div>
+                      </div>
+                      {groups.length === 0 ? (
+                        <p className="muted-sm">No groups yet. Create one from Product Groups.</p>
+                      ) : (
+                        <div className="chip-wrap">
+                          {groups.map((group) => (
+                            <button
+                              key={group.id}
+                              className={`chip${selGroups[group.id] ? " chip-on" : ""}`}
+                              onClick={() =>
+                                setSelGroups((prev) => ({
+                                  ...prev,
+                                  [group.id]: !prev[group.id],
+                                }))
+                              }
+                            >
+                              {selGroups[group.id] ? "✓ " : ""}
+                              {group.name}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="panel">
+                      <div className="panel-head">
+                        <h2>Create Interval</h2>
+                      </div>
+                      <div className="auto-row">
+                        <span className="muted-sm">Every</span>
+                        <input
+                          className="num-input"
+                          type="number"
+                          min="3"
+                          value={seconds}
+                          onChange={(e) => setSeconds(e.target.value)}
+                        />
+                        <span className="muted-sm">seconds</span>
+                        <button
+                          className="btn-secondary btn-sm"
+                          onClick={startAuto}
+                          disabled={savingInt || !canSendOrSchedule || Number(seconds) < 3}
+                        >
+                          {savingInt ? "..." : "Start"}
+                        </button>
+                      </div>
+                      <p className="muted-xs mt4">Minimum interval is 3 seconds.</p>
+                      {intervals.length > 0 && (
+                        <div className="int-list">
+                          {intervals.map((iv) => {
+                            const active = isIntervalActive(iv);
+                            return (
+                              <div key={iv.id} className="int-row">
+                                <span>
+                                  Every {getIntervalSeconds(iv)}s ·{" "}
+                                  {(iv.productIds?.length || 0) + (iv.groupIds?.length || 0)}{" "}
+                                  selections
+                                </span>
+                                <span
+                                  className={`status-pill ${active ? "pill-green" : "pill-slate"}`}
+                                >
+                                  {active ? "Active" : "Paused"}
+                                </span>
+                                <button className="link-btn" onClick={() => toggleAuto(iv)}>
+                                  {active ? "Stop" : "Start"}
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="panel">
+                    <div className="panel-head">
+                      <h2>
+                        Select Products ({visibleSelectedCount}/
+                        {rangeFilteredBroadcastProducts.length})
+                      </h2>
                       <div className="bc-btns">
                         <button
-                          className="btn-text"
+                          className="link-btn"
                           onClick={() => {
                             const n = {};
-                            rangeFilteredBroadcastProducts.forEach(
-                              (p) => (n[p.id] = true),
-                            );
+                            rangeFilteredBroadcastProducts.forEach((p) => (n[p.id] = true));
                             setSelected(n);
                           }}
                         >
                           All
                         </button>
-                        <button
-                          className="btn-text"
-                          onClick={() => setSelected({})}
-                        >
+                        <button className="link-btn" onClick={() => setSelected({})}>
                           None
                         </button>
                       </div>
                     </div>
-                    <input
-                      type="search"
-                      className="bc-search-input"
-                      placeholder="Search products by name or price..."
-                      value={broadcastSearch}
-                      onChange={(e) => setBroadcastSearch(e.target.value)}
-                    />
+
+                    <div className="search-box mb12">
+                      <Icon name="search" size={14} />
+                      <input
+                        type="search"
+                        placeholder="Search products by name or price..."
+                        value={broadcastSearch}
+                        onChange={(e) => setBroadcastSearch(e.target.value)}
+                      />
+                    </div>
+
                     <div className="range-toolbar">
                       <div className="range-chips">
                         {broadcastRanges.map((r) => (
                           <button
                             key={r.key}
                             type="button"
-                          className={`range-chip${broadcastRangeFilter[r.key] ? " range-chip-on" : ""}`}
-                          onClick={() =>
+                            className={`range-chip${broadcastRangeFilter[r.key] ? " range-chip-on" : ""}`}
+                            onClick={() =>
                               setBroadcastRangeFilter((prev) =>
                                 prev[r.key] ? {} : { [r.key]: true },
                               )
@@ -1429,223 +2100,206 @@ export default function App() {
                       {Object.values(broadcastRangeFilter).some(Boolean) && (
                         <button
                           type="button"
-                          className="btn-text"
+                          className="link-btn"
                           onClick={() => setBroadcastRangeFilter({})}
                         >
                           Clear range
                         </button>
                       )}
                     </div>
+
                     <div className="bc-products-scroll">
                       {broadcastProducts.length === 0 ? (
-                        <p className="sub">No products found in selected groups.</p>
+                        <p className="muted-sm">No products found in selected groups.</p>
                       ) : filteredBroadcastProducts.length === 0 ? (
-                        <p className="sub">No products match your search.</p>
+                        <p className="muted-sm">No products match your search.</p>
                       ) : rangeFilteredBroadcastProducts.length === 0 ? (
-                        <p className="sub">No products in selected ranges.</p>
+                        <p className="muted-sm">No products in selected ranges.</p>
                       ) : (
                         <div className="mini-grid">
-                          {rangeFilteredBroadcastProducts.map((p) => (
-                            <div
-                              key={p.id}
-                              className={`mini${selected[p.id] ? " mini-on" : ""}`}
-                              onClick={() =>
-                                setSelected((s) => ({ ...s, [p.id]: !s[p.id] }))
-                              }
-                            >
-                              <img
-                                src={
-                                  p.imageUrl ||
-                                  "https://placehold.co/200x140/f8fafc/cbd5e1?text=?"
+                          {rangeFilteredBroadcastProducts.map((p) => {
+                            const imgSrc = getProductImageSrc(p);
+                            return (
+                              <div
+                                key={p.id}
+                                className={`mini${selected[p.id] ? " mini-on" : ""}`}
+                                onClick={() =>
+                                  setSelected((s) => ({ ...s, [p.id]: !s[p.id] }))
                                 }
-                                alt={p.name}
-                                className="mini-img"
-                                onError={(e) => {
-                                  e.target.src =
-                                    "https://placehold.co/200x140/f8fafc/cbd5e1?text=?";
-                                }}
-                              />
-                              <div className="mini-info">
-                                <p className="mini-name">{p.name}</p>
-                                {p.price && <p className="mini-price">{p.price}</p>}
+                              >
+                                <img
+                                  src={
+                                    imgSrc ||
+                                    "https://placehold.co/200x140/f1f5f9/94a3b8?text=?"
+                                  }
+                                  alt={p.name}
+                                  className="mini-img"
+                                  loading="lazy"
+                                  decoding="async"
+                                  onError={(e) => {
+                                    e.currentTarget.onerror = null;
+                                    e.currentTarget.src =
+                                      "https://placehold.co/200x140/f1f5f9/94a3b8?text=?";
+                                  }}
+                                />
+                                <div className="mini-info">
+                                  <p className="mini-name">{p.name}</p>
+                                  {p.price && <p className="mini-price">{p.price}</p>}
+                                </div>
+                                {selected[p.id] && <span className="mini-ck">✓</span>}
                               </div>
-                              {selected[p.id] && <span className="mini-ck">✓</span>}
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </div>
                   </div>
                 </div>
-              </div>
-            )}
-          </section>
-        )}
-
-        {/* ADD / EDIT */}
-        {view === "add" && (
-          <section>
-            <div className="page-head">
-              <div>
-                <h1>{editId ? "Edit Product" : "Add Product"}</h1>
-                <p className="sub">
-                  {editId
-                    ? "Update product details"
-                    : "Fill in the product information"}
-                </p>
-              </div>
-              {editId && (
-                <button
-                  className="btn-secondary"
-                  onClick={() => {
-                    if (imagePreview) URL.revokeObjectURL(imagePreview);
-                    setEditId("");
-                    setForm(EMPTY);
-                    setImageFile(null);
-                    setImagePreview("");
-                    setView("products");
-                  }}
-                >
-                  Cancel
-                </button>
               )}
-            </div>
-            <form className="form-wrap" onSubmit={handleSubmit}>
-              <div className="field">
-                <label>Product Name *</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. Diamond Tennis Bracelet"
-                  value={form.name}
-                  onChange={(e) =>
-                    setForm((f) => ({ ...f, name: e.target.value }))
-                  }
-                />
-              </div>
-              <div className="field">
-                <label>Price</label>
-                <input
-                  type="text"
-                  placeholder="e.g. 2,500 AED"
-                  value={form.price}
-                  onChange={(e) =>
-                    setForm((f) => ({ ...f, price: e.target.value }))
-                  }
-                />
-              </div>
-              <div className="field">
-                <label>Photo</label>
-                <label className="file-zone" htmlFor="img-pick">
-                  {imagePreview || form.imageUrl ? (
-                    <img
-                      src={imagePreview || form.imageUrl}
-                      alt="preview"
-                      className="img-preview"
-                    />
-                  ) : (
-                    <div className="file-placeholder">
-                      <span className="file-icon">Image</span>
-                      <span className="file-hint">
-                        Click to choose an image
-                      </span>
-                      <span className="file-sub">JPG, PNG, WEBP</span>
-                    </div>
-                  )}
-                </label>
-                <input
-                  id="img-pick"
-                  type="file"
-                  accept="image/*"
-                  onChange={handleImage}
-                  style={{ display: "none" }}
-                />
-                {(imagePreview || form.imageUrl) && (
+            </section>
+          )}
+
+          {/* ── ADD / EDIT PRODUCT ── */}
+          {view === "add" && (
+            <section className="page-section">
+              <div className="page-head">
+                <div>
+                  <h1 className="page-title">{editId ? "Edit Product" : "Add Product"}</h1>
+                  <p className="page-sub">
+                    {editId ? "Update product details" : "Fill in the product information"}
+                  </p>
+                </div>
+                {editId && (
                   <button
-                    type="button"
-                    className="btn-text mt4"
+                    className="btn-secondary"
                     onClick={() => {
                       if (imagePreview) URL.revokeObjectURL(imagePreview);
+                      setEditId("");
+                      setForm(EMPTY);
                       setImageFile(null);
+                      setImageBase64Override("");
+                      setImageMimeOverride("");
                       setImagePreview("");
-                      setForm((f) => ({
-                        ...f,
-                        imageUrl: "",
-                      }));
+                      setImageRemoved(false);
+                      setView("products");
                     }}
                   >
-                    Remove image
+                    Cancel
                   </button>
                 )}
               </div>
-              <div className="field">
-                <label>Description</label>
-                <textarea
-                  rows={4}
-                  placeholder="Write a short description..."
-                  value={form.details}
-                  onChange={(e) =>
-                    setForm((f) => ({ ...f, details: e.target.value }))
-                  }
-                />
-              </div>
-              <button
-                type="submit"
-                className="btn-primary btn-block"
-                disabled={submitting}
-              >
-                {submitting
-                  ? "Saving..."
-                  : editId
-                    ? "Save Changes"
-                    : "Add Product"}
-              </button>
-            </form>
-          </section>
-        )}
 
-        {/* CHANNELS */}
-        {view === "channels" && (
-          <section>
-            <div className="page-head">
-              <div>
-                <h1>Channels</h1>
-                <p className="sub">{channels.length} connected channels</p>
-              </div>
-            </div>
-
-            <div className="two-col">
-              <div>
-                <div className="block-card">
-                  <h3 className="block-title">Add Channel</h3>
-                  <form onSubmit={addChannel} className="inline-form">
-                    <input
-                      type="text"
-                      placeholder="@channel or -100123456..."
-                      value={chInput}
-                      onChange={(e) => setChInput(e.target.value)}
-                      required
-                    />
-                    <button type="submit" className="btn-primary">
-                      Add
-                    </button>
-                  </form>
+              <form className="panel form-wrap" onSubmit={handleSubmit}>
+                <div className="field">
+                  <label>Product Name *</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. Silicone Lids"
+                    value={form.name}
+                    onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
+                  />
                 </div>
+                <div className="field">
+                  <label>Price</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. 250 INR"
+                    value={form.price}
+                    onChange={(e) => setForm((f) => ({ ...f, price: e.target.value }))}
+                  />
+                </div>
+                <div className="field">
+                  <label>Photo</label>
+                  <label className="file-zone" htmlFor="img-pick">
+                    {imagePreview || form.imageUrl ? (
+                      <img
+                        src={imagePreview || form.imageUrl}
+                        alt="preview"
+                        className="img-preview"
+                      />
+                    ) : (
+                      <div className="file-placeholder">
+                        <span className="file-icon">
+                          <Icon name="image" size={26} />
+                        </span>
+                        <span className="file-hint">Click to choose an image</span>
+                        <span className="file-sub">JPG, PNG, WEBP · stored in Firebase Storage</span>
+                      </div>
+                    )}
+                  </label>
+                  <input
+                    id="img-pick"
+                    type="file"
+                    accept="image/*"
+                    onChange={handleImage}
+                    style={{ display: "none" }}
+                  />
+                  {(imagePreview || form.imageUrl) && (
+                    <button
+                      type="button"
+                      className="link-btn mt4"
+                      onClick={() => {
+                        if (imagePreview) URL.revokeObjectURL(imagePreview);
+                        setImageFile(null);
+                        setImageBase64Override("");
+                        setImageMimeOverride("");
+                        setImagePreview("");
+                        setImageRemoved(true);
+                        setForm((f) => ({
+                          ...f,
+                          imageUrl: "",
+                        }));
+                      }}
+                    >
+                      Remove image
+                    </button>
+                  )}
+                </div>
+                <div className="field">
+                  <label>Description</label>
+                  <textarea
+                    rows={4}
+                    placeholder="Write a short description..."
+                    value={form.details}
+                    onChange={(e) => setForm((f) => ({ ...f, details: e.target.value }))}
+                  />
+                </div>
+                <button type="submit" className="btn-primary btn-block" disabled={submitting}>
+                  {submitting ? "Saving..." : editId ? "Save Changes" : "Add Product"}
+                </button>
+              </form>
+            </section>
+          )}
 
-                <div className="block-card mt">
-                  <h3 className="block-title">Add Subscribers</h3>
-                  <form onSubmit={saveSubscribers}>
+          {/* ── SCHEDULES ── */}
+          {view === "schedules" && (
+            <section className="page-section">
+              <div className="page-head">
+                <div>
+                  <h1 className="page-title">Schedules</h1>
+                  <p className="page-sub">Queue timed broadcasts and inspect job history</p>
+                </div>
+                <button className="btn-secondary" onClick={() => navigateTo("products")}>
+                  Select Products ({selIds.length})
+                </button>
+              </div>
+
+              <div className="dash-two">
+                <div className="panel">
+                  <div className="panel-head">
+                    <h2>New Scheduled Broadcast</h2>
+                  </div>
+                  <form onSubmit={createSchedule}>
                     <div className="field">
                       <label>Channel</label>
                       <select
-                        value={subForm.channelId}
+                        value={scheduleForm.channelId}
                         onChange={(e) =>
-                          setSubForm((s) => ({
-                            ...s,
-                            channelId: e.target.value,
-                          }))
+                          setScheduleForm((s) => ({ ...s, channelId: e.target.value }))
                         }
                       >
+                        <option value="">Select channel...</option>
                         {channels.map((c) => (
                           <option key={c.id} value={c.channelIdNormalized}>
                             {c.chatTitle || c.name}
@@ -1654,220 +2308,65 @@ export default function App() {
                       </select>
                     </div>
                     <div className="field">
-                      <label>Phone Numbers (one per line)</label>
-                      <textarea
-                        rows={5}
-                        placeholder={"+971501234567\n+971509876543"}
-                        value={subForm.rawNumbers}
+                      <label>Send At</label>
+                      <input
+                        type="datetime-local"
+                        value={scheduleForm.sendAt}
                         onChange={(e) =>
-                          setSubForm((s) => ({
-                            ...s,
-                            rawNumbers: e.target.value,
-                          }))
+                          setScheduleForm((s) => ({ ...s, sendAt: e.target.value }))
                         }
                       />
                     </div>
+                    <p className="muted-sm mb12">
+                      Products selected: <strong>{selIds.length}</strong>{" "}
+                      {selIds.length === 0 && "(pick products from Products or Broadcast)"}
+                    </p>
                     <button
                       type="submit"
                       className="btn-primary btn-block"
-                      disabled={savingSub}
+                      disabled={savingSched || !selIds.length || !channels.length}
                     >
-                      {savingSub ? "Saving..." : "Add Subscribers"}
+                      {savingSched ? "Scheduling..." : "Schedule Broadcast"}
                     </button>
                   </form>
                 </div>
 
-                <div className="block-card mt">
-                  <h3 className="block-title">Join Invite Links</h3>
-                  <form onSubmit={generateJoinInvites}>
-                    <div className="field">
-                      <label>Channel</label>
-                      <select
-                        value={joinForm.channelId}
-                        onChange={(e) =>
-                          setJoinForm((s) => ({
-                            ...s,
-                            channelId: e.target.value,
-                          }))
-                        }
-                      >
-                        {channels.map((c) => (
-                          <option key={c.id} value={c.channelIdNormalized}>
-                            {c.chatTitle || c.name}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="field">
-                      <label>Expire in Seconds</label>
-                      <input
-                        type="number"
-                        min="1"
-                        placeholder="3600"
-                        value={joinForm.expireSeconds}
-                        onChange={(e) =>
-                          setJoinForm((s) => ({
-                            ...s,
-                            expireSeconds: e.target.value,
-                          }))
-                        }
-                      />
-                    </div>
-                    <div className="field">
-                      <label>Phone Numbers</label>
-                      <textarea
-                        rows={5}
-                        placeholder={"+919900001111\n+919900002222"}
-                        value={joinForm.rawNumbers}
-                        onChange={(e) =>
-                          setJoinForm((s) => ({
-                            ...s,
-                            rawNumbers: e.target.value,
-                          }))
-                        }
-                      />
-                    </div>
-                    <div className="join-actions">
-                      <button
-                        type="submit"
-                        className="btn-primary"
-                        disabled={savingJoin || channels.length === 0}
-                      >
-                        {savingJoin ? "Generating..." : "Generate Links"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={loadJoinInviteStatus}
-                        disabled={loadingJoin || channels.length === 0}
-                      >
-                        {loadingJoin ? "Loading..." : "Check Status"}
-                      </button>
-                    </div>
-                    <p className="sub join-note">
-                      Telegram bot cannot DM by phone number; share generated
-                      invite link via SMS/WhatsApp/etc.
-                    </p>
-                  </form>
-                </div>
-              </div>
-
-              <div>
-                {channels.length === 0 ? (
-                  <div className="center-state small">
-                    <p className="sub">No channels yet</p>
+                <div className="panel">
+                  <div className="panel-head">
+                    <h2>Scheduled Jobs ({schedules.length})</h2>
                   </div>
-                ) : (
-                  <div className="ch-list">
-                    {channels.map((c) => (
-                      <div key={c.id} className="ch-row">
-                        <div className="ch-icon">Channel</div>
-                        <div className="ch-info">
-                          <strong>{c.chatTitle || c.name}</strong>
-                          <span className="sub">{c.channelIdNormalized}</span>
-                        </div>
-                        <button
-                          className="rm-btn"
-                          onClick={() => removeChannel(c.id)}
-                        >
-                          Remove
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                <div className="block-card mt">
-                  <div className="join-head">
-                    <h3 className="block-title">Generated Invite Links</h3>
-                    {joinRows.length > 0 && (
-                      <button
-                        type="button"
-                        className="btn-text"
-                        onClick={() =>
-                          copyText(
-                            joinRows
-                              .filter((r) => r.inviteLink)
-                              .map((r) => `${r.number},${r.inviteLink}`)
-                              .join("\n"),
-                            "All links copied",
-                          )
-                        }
-                      >
-                        Copy All
-                      </button>
-                    )}
-                  </div>
-
-                  {joinRows.length === 0 ? (
-                    <p className="sub">No invite links loaded yet.</p>
+                  {schedules.length === 0 ? (
+                    <p className="panel-empty">No scheduled jobs yet.</p>
                   ) : (
-                    <div className="join-table-wrap">
-                      <table className="join-table">
+                    <div className="table-wrap">
+                      <table className="data-table">
                         <thead>
                           <tr>
-                            <th>Number</th>
+                            <th>Channel</th>
+                            <th>Products</th>
                             <th>Status</th>
-                            <th>Expires At</th>
-                            <th>Invite Link</th>
-                            <th>Actions</th>
+                            <th>Send at</th>
+                            <th></th>
                           </tr>
                         </thead>
                         <tbody>
-                          {joinRows.map((row) => (
-                            <tr key={row.id}>
-                              <td>{row.number || "Unknown number"}</td>
+                          {schedules.map((sc) => (
+                            <tr key={sc.id}>
+                              <td className="link-cell">{sc.channelName || sc.channelId}</td>
+                              <td>{sc.productIds?.length || 0}</td>
                               <td>
-                                <span
-                                  className={`status-pill ${statusClass(row.status)}`}
-                                >
-                                  {row.status || "n/a"}
+                                <span className={`status-pill ${statusClass(sc.status)}`}>
+                                  {sc.status}
                                 </span>
-                                {row.error && (
-                                  <div className="join-err">{row.error}</div>
-                                )}
                               </td>
-                              <td>{formatDateTime(row.expiresAt)}</td>
-                              <td>
-                                {row.inviteLink ? (
-                                  <a
-                                    href={row.inviteLink}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    className="join-link"
-                                  >
-                                    {row.inviteLink}
-                                  </a>
-                                ) : (
-                                  <span className="sub">No link</span>
-                                )}
-                              </td>
-                              <td>
-                                <div className="join-side">
-                                  {row.inviteLink && (
-                                    <>
-                                      <button
-                                        type="button"
-                                        className="btn-text"
-                                        onClick={() =>
-                                          copyText(
-                                            row.inviteLink,
-                                            "Link copied",
-                                          )
-                                        }
-                                      >
-                                        Copy
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="btn-text"
-                                        onClick={() => shareInviteLink(row)}
-                                      >
-                                        Share
-                                      </button>
-                                    </>
-                                  )}
-                                </div>
+                              <td className="muted-cell">{formatDateTime(sc.sendAt)}</td>
+                              <td className="align-right">
+                                <button
+                                  className="rm-btn"
+                                  onClick={() => removeSchedule(sc.id)}
+                                >
+                                  Delete
+                                </button>
                               </td>
                             </tr>
                           ))}
@@ -1877,23 +2376,289 @@ export default function App() {
                   )}
                 </div>
               </div>
-            </div>
-          </section>
-        )}
-      </main>
+            </section>
+          )}
 
+          {/* ── CHANNELS ── */}
+          {view === "channels" && (
+            <section className="page-section">
+              <div className="page-head">
+                <div>
+                  <h1 className="page-title">Channels</h1>
+                  <p className="page-sub">{channels.length} connected channels</p>
+                </div>
+              </div>
+
+              <div className="dash-two">
+                <div className="bc-col">
+                  <div className="panel">
+                    <div className="panel-head">
+                      <h2>Add Channel</h2>
+                    </div>
+                    <form onSubmit={addChannel} className="inline-form">
+                      <input
+                        type="text"
+                        placeholder="@channel or -100123456..."
+                        value={chInput}
+                        onChange={(e) => setChInput(e.target.value)}
+                        required
+                      />
+                      <button type="submit" className="btn-primary">
+                        Add
+                      </button>
+                    </form>
+                  </div>
+
+                  <div className="panel">
+                    <div className="panel-head">
+                      <h2>Add Subscribers</h2>
+                    </div>
+                    <form onSubmit={saveSubscribers}>
+                      <div className="field">
+                        <label>Channel</label>
+                        <select
+                          value={subForm.channelId}
+                          onChange={(e) =>
+                            setSubForm((s) => ({ ...s, channelId: e.target.value }))
+                          }
+                        >
+                          {channels.map((c) => (
+                            <option key={c.id} value={c.channelIdNormalized}>
+                              {c.chatTitle || c.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label>Phone Numbers (one per line)</label>
+                        <textarea
+                          rows={4}
+                          placeholder={"+971501234567\n+971509876543"}
+                          value={subForm.rawNumbers}
+                          onChange={(e) =>
+                            setSubForm((s) => ({ ...s, rawNumbers: e.target.value }))
+                          }
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        className="btn-primary btn-block"
+                        disabled={savingSub}
+                      >
+                        {savingSub ? "Saving..." : "Add Subscribers"}
+                      </button>
+                    </form>
+                  </div>
+
+                  <div className="panel">
+                    <div className="panel-head">
+                      <h2>Join Invite Links</h2>
+                    </div>
+                    <form onSubmit={generateJoinInvites}>
+                      <div className="field">
+                        <label>Channel</label>
+                        <select
+                          value={joinForm.channelId}
+                          onChange={(e) =>
+                            setJoinForm((s) => ({ ...s, channelId: e.target.value }))
+                          }
+                        >
+                          {channels.map((c) => (
+                            <option key={c.id} value={c.channelIdNormalized}>
+                              {c.chatTitle || c.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label>Expire in Seconds</label>
+                        <input
+                          type="number"
+                          min="1"
+                          placeholder="3600"
+                          value={joinForm.expireSeconds}
+                          onChange={(e) =>
+                            setJoinForm((s) => ({ ...s, expireSeconds: e.target.value }))
+                          }
+                        />
+                      </div>
+                      <div className="field">
+                        <label>Phone Numbers</label>
+                        <textarea
+                          rows={4}
+                          placeholder={"+919900001111\n+919900002222"}
+                          value={joinForm.rawNumbers}
+                          onChange={(e) =>
+                            setJoinForm((s) => ({ ...s, rawNumbers: e.target.value }))
+                          }
+                        />
+                      </div>
+                      <div className="join-actions">
+                        <button
+                          type="submit"
+                          className="btn-primary"
+                          disabled={savingJoin || channels.length === 0}
+                        >
+                          {savingJoin ? "Generating..." : "Generate Links"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={loadJoinInviteStatus}
+                          disabled={loadingJoin || channels.length === 0}
+                        >
+                          {loadingJoin ? "Loading..." : "Check Status"}
+                        </button>
+                      </div>
+                      <p className="muted-xs mt12">
+                        Telegram bot cannot DM by phone number; share generated invite links via SMS/WhatsApp.
+                      </p>
+                    </form>
+                  </div>
+                </div>
+
+                <div className="bc-col">
+                  <div className="panel">
+                    <div className="panel-head">
+                      <h2>Connected Channels ({channels.length})</h2>
+                    </div>
+                    {channels.length === 0 ? (
+                      <p className="panel-empty">No channels yet</p>
+                    ) : (
+                      <div className="table-wrap">
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th>Channel</th>
+                              <th>ID</th>
+                              <th></th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {channels.map((c) => (
+                              <tr key={c.id}>
+                                <td className="link-cell">
+                                  <span className="dot dot-green" /> {c.chatTitle || c.name}
+                                </td>
+                                <td className="muted-cell">{c.channelIdNormalized}</td>
+                                <td className="align-right">
+                                  <button
+                                    className="rm-btn"
+                                    onClick={() => removeChannel(c.id)}
+                                  >
+                                    Remove
+                                  </button>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="panel">
+                    <div className="panel-head">
+                      <h2>Generated Invite Links</h2>
+                      {joinRows.length > 0 && (
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() =>
+                            copyText(
+                              joinRows
+                                .filter((r) => r.inviteLink)
+                                .map((r) => `${r.number},${r.inviteLink}`)
+                                .join("\n"),
+                              "All links copied",
+                            )
+                          }
+                        >
+                          Copy All
+                        </button>
+                      )}
+                    </div>
+
+                    {joinRows.length === 0 ? (
+                      <p className="panel-empty">No invite links loaded yet.</p>
+                    ) : (
+                      <div className="table-wrap">
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th>Number</th>
+                              <th>Status</th>
+                              <th>Expires At</th>
+                              <th>Invite Link</th>
+                              <th>Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {joinRows.map((row) => (
+                              <tr key={row.id}>
+                                <td>{row.number || "Unknown"}</td>
+                                <td>
+                                  <span className={`status-pill ${statusClass(row.status)}`}>
+                                    {row.status || "n/a"}
+                                  </span>
+                                  {row.error && <div className="join-err">{row.error}</div>}
+                                </td>
+                                <td className="muted-cell">{formatDateTime(row.expiresAt)}</td>
+                                <td>
+                                  {row.inviteLink ? (
+                                    <a
+                                      href={row.inviteLink}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="join-link"
+                                    >
+                                      {row.inviteLink}
+                                    </a>
+                                  ) : (
+                                    <span className="muted-xs">No link</span>
+                                  )}
+                                </td>
+                                <td>
+                                  {row.inviteLink && (
+                                    <div className="join-side">
+                                      <button
+                                        type="button"
+                                        className="link-btn"
+                                        onClick={() => copyText(row.inviteLink, "Link copied")}
+                                      >
+                                        Copy
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="link-btn"
+                                        onClick={() => shareInviteLink(row)}
+                                      >
+                                        Share
+                                      </button>
+                                    </div>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </section>
+          )}
+        </main>
+      </div>
+
+      {/* ── GROUP MODAL ── */}
       {groupModal && (
         <div className="overlay" onClick={closeGroupModal}>
-          <div
-            className="modal modal-group"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h2>
-              {groupModal.id ? "Edit Product Group" : "Create Product Group"}
-            </h2>
+          <div className="modal modal-group" onClick={(e) => e.stopPropagation()}>
+            <h2>{groupModal.id ? "Edit Product Group" : "Create Product Group"}</h2>
             <form onSubmit={saveGroup}>
               <div className="modal-group-body">
-                {/* LEFT: group name */}
                 <div className="modal-group-left">
                   <div className="field" style={{ marginBottom: 0 }}>
                     <label>Group Name *</label>
@@ -1910,13 +2675,12 @@ export default function App() {
                       placeholder="e.g. Kitchen Items"
                     />
                   </div>
-                  <div className="sum-row" style={{ padding: "0.5rem 0.75rem", background: "var(--bg)", borderRadius: "var(--r-sm)", border: "1px solid var(--border)" }}>
-                    <span className="sub">Selected</span>
+                  <div className="sum-row group-count-box">
+                    <span className="muted-sm">Selected</span>
                     <strong>{groupModalProductIds.length}</strong>
                   </div>
                 </div>
 
-                {/* RIGHT: product search + list */}
                 <div className="modal-group-right">
                   <div className="group-products-header">
                     <label>
@@ -1924,14 +2688,15 @@ export default function App() {
                       {groupSearch.trim() ? " matching" : " total"})
                     </label>
                   </div>
-                  <input
-                    type="search"
-                    className="bc-search-input"
-                    placeholder="Search by name or price..."
-                    value={groupSearch}
-                    onChange={(e) => setGroupSearch(e.target.value)}
-                    style={{ marginBottom: "0.5rem" }}
-                  />
+                  <div className="search-box mb12">
+                    <Icon name="search" size={14} />
+                    <input
+                      type="search"
+                      placeholder="Search by name or price..."
+                      value={groupSearch}
+                      onChange={(e) => setGroupSearch(e.target.value)}
+                    />
+                  </div>
                   <div className="range-toolbar">
                     <div className="range-chips">
                       {groupRanges.map((r) => (
@@ -1952,7 +2717,7 @@ export default function App() {
                     {Object.values(groupRangeFilter).some(Boolean) && (
                       <button
                         type="button"
-                        className="btn-text"
+                        className="link-btn"
                         onClick={() => setGroupRangeFilter({})}
                       >
                         Clear range
@@ -1961,68 +2726,66 @@ export default function App() {
                   </div>
                   <div className="group-product-list">
                     {filteredGroupProducts.length === 0 ? (
-                      <p className="sub" style={{ padding: "0.75rem", gridColumn: "1/-1" }}>
+                      <p className="muted-sm" style={{ padding: "0.75rem", gridColumn: "1/-1" }}>
                         No products match your search.
                       </p>
                     ) : rangeFilteredGroupProducts.length === 0 ? (
-                      <p className="sub" style={{ padding: "0.75rem", gridColumn: "1/-1" }}>
+                      <p className="muted-sm" style={{ padding: "0.75rem", gridColumn: "1/-1" }}>
                         No products in selected ranges.
                       </p>
                     ) : (
-                      rangeFilteredGroupProducts.map((p) => (
-                        <label
-                          key={p.id}
-                          className={`group-product-item${groupModal.selected[p.id] ? " group-product-item-on" : ""}`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={Boolean(groupModal.selected[p.id])}
-                            onChange={() =>
-                              setGroupModal((prev) => ({
-                                ...prev,
-                                selected: {
-                                  ...prev.selected,
-                                  [p.id]: !prev.selected[p.id],
-                                },
-                              }))
-                            }
-                          />
-                          <img
-                            src={
-                              p.imageUrl ||
-                              "https://placehold.co/110x80/f8fafc/cbd5e1?text=?"
-                            }
-                            alt={p.name}
-                            className="group-product-img"
-                            onError={(e) => {
-                              e.target.src =
-                                "https://placehold.co/110x80/f8fafc/cbd5e1?text=?";
-                            }}
-                          />
-                          <div className="group-product-meta">
-                            <strong>{p.name}</strong>
-                            {p.price && <span>{p.price}</span>}
-                          </div>
-                        </label>
-                      ))
+                      rangeFilteredGroupProducts.map((p) => {
+                        const imgSrc = getProductImageSrc(p);
+                        return (
+                          <label
+                            key={p.id}
+                            className={`group-product-item${groupModal.selected[p.id] ? " group-product-item-on" : ""}`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={Boolean(groupModal.selected[p.id])}
+                              onChange={() =>
+                                setGroupModal((prev) => ({
+                                  ...prev,
+                                  selected: {
+                                    ...prev.selected,
+                                    [p.id]: !prev.selected[p.id],
+                                  },
+                                }))
+                              }
+                            />
+                            <img
+                              src={
+                                imgSrc ||
+                                "https://placehold.co/110x80/f1f5f9/94a3b8?text=?"
+                              }
+                              alt={p.name}
+                              className="group-product-img"
+                              loading="lazy"
+                              decoding="async"
+                              onError={(e) => {
+                                e.currentTarget.onerror = null;
+                                e.currentTarget.src =
+                                  "https://placehold.co/110x80/f1f5f9/94a3b8?text=?";
+                              }}
+                            />
+                            <div className="group-product-meta">
+                              <strong>{p.name}</strong>
+                              {p.price && <span>{p.price}</span>}
+                            </div>
+                          </label>
+                        );
+                      })
                     )}
                   </div>
                 </div>
               </div>
 
               <div className="group-modal-actions">
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={closeGroupModal}
-                >
+                <button type="button" className="btn-secondary" onClick={closeGroupModal}>
                   Cancel
                 </button>
-                <button
-                  type="submit"
-                  className="btn-primary"
-                  disabled={groupSaving}
-                >
+                <button type="submit" className="btn-primary" disabled={groupSaving}>
                   {groupSaving
                     ? "Saving..."
                     : groupModal.id
@@ -2035,26 +2798,23 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL */}
+      {/* ── MODAL ── */}
       {modal && (
         <div className="overlay" onClick={() => setModal(null)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <p className="modal-icon">Done</p>
+            <p className="modal-icon">🎉</p>
             <h2>Broadcast Complete</h2>
             <div className="modal-row">
               <div className="modal-stat">
                 <span className="modal-num ok">{modal.sent}</span>
-                <span className="sub">Sent</span>
+                <span className="muted-sm">Sent</span>
               </div>
               <div className="modal-stat">
                 <span className="modal-num fail">{modal.failed}</span>
-                <span className="sub">Failed</span>
+                <span className="muted-sm">Failed</span>
               </div>
             </div>
-            <button
-              className="btn-primary btn-block"
-              onClick={() => setModal(null)}
-            >
+            <button className="btn-primary btn-block" onClick={() => setModal(null)}>
               Done
             </button>
           </div>
