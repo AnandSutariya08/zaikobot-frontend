@@ -1,4 +1,4 @@
-﻿import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   apiAddChannel,
   apiAddProduct,
@@ -25,6 +25,7 @@ import {
   apiTelegramCheck,
   apiUpdateProduct,
   apiUpdateProductGroup,
+  getProductImageFallbackUrl,
 } from "./api";
 import { Icon } from "./icons";
 import {
@@ -46,18 +47,21 @@ async function readBlobAsDataUrl(blob) {
   });
 }
 
-async function loadImageForTablePdf(url) {
-  if (!url) return null;
-  if (url.startsWith("data:image/")) return url;
-  try {
-    const response = await fetch(url);
-    if (!response.ok) return null;
-    const blob = await response.blob();
-    if (!blob.type.startsWith("image/")) return null;
-    return await readBlobAsDataUrl(blob);
-  } catch {
-    return null;
+async function loadImageForTablePdf(url, fallbackUrl = "") {
+  const candidates = [url, fallbackUrl].filter(Boolean);
+  for (const candidate of candidates) {
+    if (candidate.startsWith("data:image/")) return candidate;
+    try {
+      const response = await fetch(candidate);
+      if (!response.ok) continue;
+      const blob = await response.blob();
+      if (!blob.type.startsWith("image/")) continue;
+      return await readBlobAsDataUrl(blob);
+    } catch {
+      // Try next candidate
+    }
   }
+  return null;
 }
 
 async function mapWithConcurrency(items, limit, mapper) {
@@ -249,6 +253,20 @@ function filterItemsByRanges(items, ranges, selectedRangesMap) {
 
 function getProductImageSrc(product) {
   return String(product?.imageUrl || product?.imageBase64 || "").trim();
+}
+
+function handleProductImgError(e, productId, placeholderUrl) {
+  const img = e.currentTarget;
+  const fallback = productId ? getProductImageFallbackUrl(productId) : "";
+  const alreadyProxy =
+    productId && img.src.includes(`/api/products/${encodeURIComponent(String(productId))}/image`);
+  if (fallback && !img.dataset.proxyTried && !alreadyProxy) {
+    img.dataset.proxyTried = "1";
+    img.src = fallback;
+    return;
+  }
+  img.onerror = null;
+  img.src = placeholderUrl;
 }
 
 function isIntervalActive(iv) {
@@ -1127,8 +1145,10 @@ export default function App() {
       const imageCache = new Map();
       const rows = await mapWithConcurrency(sourceProducts, 3, async (product, index) => {
         const imageUrl = getProductImageSrc(product);
-        if (imageUrl && !imageCache.has(imageUrl)) {
-          imageCache.set(imageUrl, loadImageForTablePdf(imageUrl));
+        const fallbackUrl = product.id ? getProductImageFallbackUrl(product.id) : "";
+        const cacheKey = `${imageUrl}|${fallbackUrl}`;
+        if ((imageUrl || fallbackUrl) && !imageCache.has(cacheKey)) {
+          imageCache.set(cacheKey, loadImageForTablePdf(imageUrl, fallbackUrl));
         }
         return {
           id: product.id || `${index}`,
@@ -1136,7 +1156,7 @@ export default function App() {
           name: shortText(product.name || "Unnamed Product", 48),
           price: shortText(product.price || "-", 24),
           details: shortText(product.details || "-", 110),
-          imageSrc: imageUrl ? await imageCache.get(imageUrl) : null,
+          imageSrc: imageUrl || fallbackUrl ? await imageCache.get(cacheKey) : null,
         };
       });
       const blob = await pdf(
@@ -1736,17 +1756,20 @@ export default function App() {
                           <img
                             src={
                               imgSrc ||
+                              (p.id ? getProductImageFallbackUrl(p.id) : "") ||
                               "https://placehold.co/400x300/f1f5f9/94a3b8?text=No+Image"
                             }
                             alt={p.name}
                             className="card-img"
                             loading="lazy"
                             decoding="async"
-                            onError={(e) => {
-                              e.currentTarget.onerror = null;
-                              e.currentTarget.src =
-                                "https://placehold.co/400x300/f1f5f9/94a3b8?text=No+Image";
-                            }}
+                            onError={(e) =>
+                              handleProductImgError(
+                                e,
+                                p.id,
+                                "https://placehold.co/400x300/f1f5f9/94a3b8?text=No+Image",
+                              )
+                            }
                           />
                           <div className="card-body">
                             <h3 className="card-name">{p.name}</h3>
@@ -2130,17 +2153,20 @@ export default function App() {
                                 <img
                                   src={
                                     imgSrc ||
+                                    (p.id ? getProductImageFallbackUrl(p.id) : "") ||
                                     "https://placehold.co/200x140/f1f5f9/94a3b8?text=?"
                                   }
                                   alt={p.name}
                                   className="mini-img"
                                   loading="lazy"
                                   decoding="async"
-                                  onError={(e) => {
-                                    e.currentTarget.onerror = null;
-                                    e.currentTarget.src =
-                                      "https://placehold.co/200x140/f1f5f9/94a3b8?text=?";
-                                  }}
+                                  onError={(e) =>
+                                    handleProductImgError(
+                                      e,
+                                      p.id,
+                                      "https://placehold.co/200x140/f1f5f9/94a3b8?text=?",
+                                    )
+                                  }
                                 />
                                 <div className="mini-info">
                                   <p className="mini-name">{p.name}</p>
@@ -2217,6 +2243,15 @@ export default function App() {
                         src={imagePreview || form.imageUrl}
                         alt="preview"
                         className="img-preview"
+                        onError={(e) => {
+                          if (!imagePreview && editId) {
+                            handleProductImgError(
+                              e,
+                              editId,
+                              "https://placehold.co/400x300/f1f5f9/94a3b8?text=No+Image",
+                            );
+                          }
+                        }}
                       />
                     ) : (
                       <div className="file-placeholder">
@@ -2757,17 +2792,20 @@ export default function App() {
                             <img
                               src={
                                 imgSrc ||
+                                (p.id ? getProductImageFallbackUrl(p.id) : "") ||
                                 "https://placehold.co/110x80/f1f5f9/94a3b8?text=?"
                               }
                               alt={p.name}
                               className="group-product-img"
                               loading="lazy"
                               decoding="async"
-                              onError={(e) => {
-                                e.currentTarget.onerror = null;
-                                e.currentTarget.src =
-                                  "https://placehold.co/110x80/f1f5f9/94a3b8?text=?";
-                              }}
+                              onError={(e) =>
+                                handleProductImgError(
+                                  e,
+                                  p.id,
+                                  "https://placehold.co/110x80/f1f5f9/94a3b8?text=?",
+                                )
+                              }
                             />
                             <div className="group-product-meta">
                               <strong>{p.name}</strong>

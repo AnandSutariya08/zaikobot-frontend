@@ -1,5 +1,9 @@
 const API_BASE = "https://zaikobot-backend.onrender.com/api";
 
+export function getProductImageFallbackUrl(productId) {
+  return `${API_BASE}/products/${encodeURIComponent(String(productId || ""))}/image`;
+}
+
 async function request(path, options = {}) {
   let res;
   try {
